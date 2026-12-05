@@ -22,6 +22,7 @@ This module owns the `gcloud` seam (`gcloud` mutations / `gout` reads); the
 dry-run gate, fail-loud discipline, and printer live in `engine/core.py` (ADR-003).
 Tests stub `gcloud`/`gout` here (no GCP access needed).
 """
+import datetime
 import json
 import os
 import re
@@ -394,6 +395,34 @@ def ensure_wif(cfg, project):
                    project, f"  bind wif {repo}@{env} → {sa['name']}")
 
 
+# R13 (DECISIONS 2026-12-05): every deployer named in a `deployed_by` line also holds this read-only
+# ORG custom role on the project, because sync-bundle-key lists every Cloud Run service, job and
+# revision before it disables an old bundle version. Six permissions, defined in the config repo's
+# bootstrap/roles/org/deployerReader.yaml and applied by manage-roles.sh, never by this engine.
+DEPLOYER_READER_ROLE_ID = "deployerReader"
+
+
+def _deployer_reader_role(cfg):
+    """`organizations/<id>/roles/deployerReader`, the org taken from `provisioner.scope`. Same full
+    form the configs use for every other org custom role (`organizations/<id>/roles/x`)."""
+    scope = (cfg.get("provisioner") or {}).get("scope") or ""
+    if not scope.startswith("organizations/") or scope.count("/") != 1 or scope.endswith("/"):
+        sys.exit(f"deployed_by grants the org custom role {DEPLOYER_READER_ROLE_ID} (R13), so "
+                 f"provisioner.scope must be organizations/<id>, got {scope or 'no scope'!r}")
+    return f"{scope}/roles/{DEPLOYER_READER_ROLE_ID}"
+
+
+def _ensure_deployer_reader(cfg, project, deployer):
+    role = _deployer_reader_role(cfg)
+    require_role_exists(role)
+    email = sa_email(deployer, project)
+    if sa_has_role(project, email, role):
+        c("ok", f"  role {role} → {deployer}")
+    else:
+        do(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
+            f"--role={role}", "--condition=None"], project, f"  bind {role} → {deployer}")
+
+
 def ensure_act_as(cfg, project):
     """act-as (impersonation) bindings between SAs we own: a deployer SA (member) is granted
     roles/iam.serviceAccountUser ON a runtime SA (target) so it may deploy/run-as it. This IS
@@ -407,6 +436,7 @@ def ensure_act_as(cfg, project):
     line the project's deploy needs."""
     print("act_as:")
     declared = False
+    reader_done = set()     # a deployer named in several deployed_by lines is granted once
     for sa in cfg.get("service_accounts", []):
         _service_agents(sa, project)    # validate at plan time; phase 1 never writes the agent
         for d in _deployed_by(sa):
@@ -423,6 +453,9 @@ def ensure_act_as(cfg, project):
                 do(["iam", "service-accounts", "add-iam-policy-binding", target, "--project", project,
                     "--role=roles/iam.serviceAccountUser", f"--member={member}"],
                    project, f"bind deployed_by {d} → {sa['name']}")
+            if d not in reader_done:
+                reader_done.add(d)
+                _ensure_deployer_reader(cfg, project, d)
         targets = sa.get("act_as") or []
         if not targets:
             continue
@@ -760,6 +793,16 @@ def ensure_resource_roles(cfg, project):
         spec = _RESOURCE_KINDS[kind]
         member = f"serviceAccount:{sa_email(sa_name, project)}"
         if not gout(spec["args"]("describe", ref, project)):
+            if kind == "kms_keys" and core.DRY and name in _baseline_keys(cfg):
+                # ADR-016 point 3: the baseline step of THIS run creates the key, so the plan
+                # says "would" instead of failing. Only in dry-run: after a real apply the key
+                # exists, and a still-missing one then fails loud below.
+                for role in roles:
+                    require_role_exists(role)
+                    do(spec["args"]("add-iam-policy-binding", ref, project) +
+                       [f"--member={member}", f"--role={role}"],
+                       project, f"  bind {role} on {spec['noun']} {name} → {sa_name}")
+                continue
             # Never auto-create: the resource is app-owned (ADR-001). Silently skipping
             # would make a clean plan a lie about access that does not exist.
             raise SystemExit(
@@ -1154,7 +1197,176 @@ def prune_foreign_members(cfg, project):
         c("ok", "no extra foreign-member roles")
 
 
+# ── baseline (ADR-016): a declared API list + KMS key rings and keys ──────────
+# The second owner-ruled exception to ADR-001's access-only scope (after ADR-015), for exactly
+# two resource kinds. Create/enable only: an API is never turned off, a key ring/key/version is
+# never deleted or destroyed, and `--prune` is report-only. Config (one block per project):
+#   baseline:
+#     apis: [cloudresourcemanager.googleapis.com, sts.googleapis.com, cloudkms.googleapis.com]
+#     kms:  [<location>/<keyring>/<key>]        # the id format of resource_roles.kms_keys
+# Runs FIRST (dict order of HANDLERS): APIs, then key rings, then keys, before every access step.
+_BASELINE_KEYS = {"apis", "kms"}
+_BASELINE_REQUIRED_APIS = ("cloudresourcemanager.googleapis.com", "sts.googleapis.com")
+_CLOUDKMS_API = "cloudkms.googleapis.com"
+
+
+def _baseline(cfg):
+    """(apis, kms ids, {id: rotation days}) from `baseline:`, or None when absent. A `kms` entry is a
+    bare id or `{id, rotation: <n>d}`. Invalid config exits at plan time."""
+    if "baseline" not in cfg:
+        return None
+    b = cfg["baseline"]
+    if not isinstance(b, dict):
+        sys.exit(f"baseline: must be a mapping with `apis` and optional `kms`, got {type(b).__name__}")
+    extra = sorted(set(b) - _BASELINE_KEYS)
+    if extra:
+        sys.exit(f"baseline: unknown key(s) {extra}; only {sorted(_BASELINE_KEYS)} are allowed")
+    apis, kms = b.get("apis"), b.get("kms") or []
+    if (not isinstance(apis, list) or not apis
+            or not all(isinstance(a, str) and a.strip() for a in apis)):
+        sys.exit("baseline: `apis` is required: a non-empty list of service names")
+    if not isinstance(kms, list):
+        sys.exit("baseline: `kms` must be a list of '<location>/<keyring>/<key>' ids or "
+                 "{id: ..., rotation: <n>d} mappings")
+    ids, rotation = [], {}
+    for entry in kms:
+        if isinstance(entry, dict):
+            if "id" not in entry or set(entry) - {"id", "rotation"}:
+                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation`, nothing else")
+            kid = entry["id"]
+            if "rotation" in entry:
+                rot = entry["rotation"]
+                m = re.fullmatch(r"([0-9]+)d", rot) if isinstance(rot, str) else None
+                if not m or int(m.group(1)) < 1:
+                    sys.exit(f"baseline: kms {kid!r} rotation {rot!r} must be a whole number of days "
+                             f">= 1, written like '90d'")
+                rotation[kid] = int(m.group(1))
+        elif isinstance(entry, str):
+            kid = entry
+        else:
+            sys.exit(f"baseline: kms entry {entry!r} must be an id string or a mapping")
+        if not isinstance(kid, str):
+            sys.exit(f"baseline: kms id {kid!r} must be a string")
+        _kms_ref(kid, "p")      # shape check, shared with resource_roles.kms_keys
+        ids.append(kid)
+    kms = ids
+    need = list(_BASELINE_REQUIRED_APIS) + ([_CLOUDKMS_API] if kms else [])
+    missing = [a for a in need if a not in apis]
+    if missing:
+        sys.exit(f"baseline: `apis` must also list {missing} (ADR-016 decision 2)")
+    return list(dict.fromkeys(apis)), list(dict.fromkeys(kms)), rotation
+
+
+def _baseline_keys(cfg):
+    got = _baseline(cfg)
+    return set(got[1]) if got else set()
+
+
+def _report_undeclared_kms(project, kms):
+    """Live key rings/keys in the declared locations that config does not name: reported, never
+    removed (ADR-016 decision 1). Reads only."""
+    want = {tuple(k.split("/")) for k in kms}
+    n = 0
+    for loc in sorted({k[0] for k in want}):
+        for ring in sorted(_kms_live_list(project, ["kms", "keyrings", "list", "--location", loc])):
+            if not any(w[:2] == (loc, ring) for w in want):
+                n += 1
+                print(f"::warning::baseline: live key ring {loc}/{ring} is not declared "
+                      f"(reported, never removed)")
+            for key in sorted(_kms_live_list(project, ["kms", "keys", "list", "--keyring", ring,
+                                                       "--location", loc])):
+                if (loc, ring, key) not in want:
+                    n += 1
+                    print(f"::warning::baseline: live key {loc}/{ring}/{key} is not declared "
+                          f"(reported, never removed)")
+    return n
+
+
+def _kms_live_list(project, args):
+    out = gout(args + ["--format=value(name)"], project)
+    return {line.rsplit("/", 1)[-1] for line in out.splitlines() if line.strip()}
+
+
+def _warn_rotation_drift(kid, want_days, live_period):
+    """A live key whose rotationPeriod differs from the declared one: a warning naming both values.
+    Never a `~ would`, never a failure, never a mutation (cloudkms.cryptoKeys.update is not granted)."""
+    live_s = int(live_period[:-1]) if re.fullmatch(r"[0-9]+s", live_period or "") else None
+    if (want_days * 86400 if want_days else None) == live_s:
+        return
+    want = f"{want_days}d ({want_days * 86400}s)" if want_days else "none"
+    print(f"::warning::baseline: kms key {kid} rotation drift: declared {want}, live "
+          f"{live_period or 'none'} (reported, never changed)")
+
+
+def ensure_baseline(cfg, project):
+    print("baseline:")
+    got = _baseline(cfg)
+    if got is None:
+        c("skip", "no baseline declared")
+        return
+    apis, kms, rotation = got
+    live = set(gout(["services", "list", "--enabled", "--format=value(config.name)"],
+                    project).split())
+    for api in apis:
+        if api in live:
+            c("ok", f"api {api}")
+        else:
+            do(["services", "enable", api], project, f"enable api {api}")
+    # cloudkms off live (declared above, so this run turns it on): every ring and key is
+    # "would create" and nothing is listed against the disabled API (ADR-016 decision 3).
+    kms_on = _CLOUDKMS_API in live
+    rings_done = set()
+    for k in kms:
+        loc, ring, key = k.split("/")
+        ring_live = kms_on and bool(gout(["kms", "keyrings", "describe", ring, "--location", loc,
+                                          "--format=value(name)"], project))
+        if ring_live:
+            c("ok", f"kms key ring {loc}/{ring}")
+        elif (loc, ring) not in rings_done:
+            do(["kms", "keyrings", "create", ring, "--location", loc], project,
+               f"create kms key ring {ring} ({loc})")
+        rings_done.add((loc, ring))
+        key_live = ring_live and gout(["kms", "keys", "describe", key, "--keyring", ring,
+                                       "--location", loc, "--format=value(name,rotationPeriod)"],
+                                      project)
+        if key_live:
+            c("ok", f"kms key {k}")
+            _warn_rotation_drift(k, rotation.get(k), key_live.partition("\t")[2].strip())
+        else:
+            # A symmetric encryption key, the only kind the platform uses. Rotation is set at
+            # create only (owner ruling 2026-12-05); no other attribute is reconciled.
+            args = ["kms", "keys", "create", key, "--keyring", ring, "--location", loc,
+                    "--purpose=encryption"]
+            if k in rotation:
+                nxt = (datetime.datetime.now(datetime.timezone.utc)
+                       + datetime.timedelta(days=rotation[k])).strftime("%Y-%m-%dT%H:%M:%SZ")
+                args += [f"--rotation-period={rotation[k]}d", f"--next-rotation-time={nxt}"]
+            do(args, project, f"create kms key {key} ({loc}/{ring})"
+                              + (f" rotating every {rotation[k]}d" if k in rotation else ""))
+    undeclared = _report_undeclared_kms(project, kms) if kms and kms_on else 0
+    print(f"  baseline: examined {len(apis)} API(s), {len(kms)} key(s); "
+          f"{undeclared} undeclared live (never removed)")
+
+
+def prune_baseline(cfg, project):
+    """Report-only. ADR-016: no API is ever turned off and no key ring, key or version is ever
+    deleted, `--prune` included."""
+    print("prune baseline:")
+    got = _baseline(cfg)
+    if got is None:
+        c("skip", "no baseline declared")
+        return
+    _apis, kms, _rot = got
+    live = set(gout(["services", "list", "--enabled", "--format=value(config.name)"],
+                    project).split())
+    undeclared = _report_undeclared_kms(project, kms) if kms and _CLOUDKMS_API in live else 0
+    c("ok", f"baseline is never pruned (APIs stay on, keys stay); {undeclared} undeclared live key "
+            f"object(s) reported")
+
+
 HANDLERS = {
+    # FIRST: dict order is run order, and the APIs and keys must exist before any access step.
+    "baseline": ensure_baseline,
     "service_accounts": ensure_service_accounts,
     "act_as": ensure_act_as,
     "resource_roles": ensure_resource_roles,
@@ -1747,6 +1959,7 @@ def prune_wif(cfg, project):
 
 
 PRUNERS = {
+    "baseline": prune_baseline,
     "service_accounts": prune_service_accounts,
     "act_as": prune_act_as,
     "wif": prune_wif,

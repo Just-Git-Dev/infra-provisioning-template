@@ -18,7 +18,7 @@ Two providers, selected per-target via a `kind` discriminator in `config.yaml`:
 
 | Provider | Owns (access/identity + tenancy — NOT workloads) |
 |---|---|
-| **gcp** | service accounts + their project IAM roles (`service_accounts`), SA→SA impersonation (`act_as`, and `deployed_by: [<d>-deployer]` declared on the runtime SA; `service_agents: [pubsub]` declares a Google service agent's fixed role on a `<d>-run` SA so `sa_audit` accepts it, declare-only), **roles scoped to a single resource** (`resource_roles`), app-repo Workload-Identity Federation (`wif`) |
+| **gcp** | service accounts + their project IAM roles (`service_accounts`), SA→SA impersonation (`act_as`, and `deployed_by: [<d>-deployer]` declared on the runtime SA; `service_agents: [pubsub]` declares a Google service agent's fixed role on a `<d>-run` SA so `sa_audit` accepts it, declare-only), **roles scoped to a single resource** (`resource_roles`), app-repo Workload-Identity Federation (`wif`), and a per-project `baseline` (API list + KMS key rings/keys, create-only) |
 | **kubernetes** | Namespace, ResourceQuota, NetworkPolicy, RBAC, KSA + Workload-Identity (`namespace`/`quota`/`network_policy`/`rbac`/`ksa`); and standing exposure infra — Service, Certificate, Ingress, HPA, PDB |
 
 **Deliberately not owned:** the Deployment/workload + image (your CD owns those) and
@@ -121,6 +121,45 @@ Three things about that are deliberate:
 The pruner expands capabilities too. It has to: comparing live roles against the *unexpanded*
 list would make every capability-granted role look undeclared, and the next `--prune` would
 unbind exactly what the config just asked for.
+
+### `baseline` — a project's API list and KMS key rings and keys
+
+A second, narrow exception to the access-only scope (the design of record is ADR-016 in the config
+repo). One top-level block per project config; it runs FIRST, before any access subsystem:
+
+    baseline:
+      apis:                                  # required; each one is turned on, NEVER off
+        - cloudresourcemanager.googleapis.com   # required
+        - sts.googleapis.com                    # required
+        - cloudkms.googleapis.com               # required when `kms:` is not empty
+      kms:                                   # optional; <location>/<keyring>/<key>, the id format of resource_roles.kms_keys
+        - global/app-ring/app-key
+        - {id: global/app-ring/rotating-key, rotation: 90d}   # optional rotation: whole days >= 1
+
+- A `kms` entry is a bare id or `{id, rotation: <n>d}`. Rotation is set at CREATE only: the key gets
+  `--rotation-period=<n>d` and `--next-rotation-time` one period from now. A live key whose
+  `rotationPeriod` differs (including declared-vs-none and the reverse) prints a
+  `::warning::` naming both values; it is never a `~ would`, never fails and is never changed
+  (`cloudkms.cryptoKeys.update` is not granted). A bad rotation value is refused.
+- A missing API is enabled; a missing key ring, then key, is created (symmetric encryption, no other
+  attribute is reconciled). A key ring, key or key version is **never deleted or destroyed**, and
+  `--prune` is report-only: a live key or ring the config does not name is printed as a warning.
+- Dry-run is accurate. On a project where `cloudkms` is still off, nothing is listed against it:
+  every declared ring and key reads `~ would create`, and a `resource_roles.kms_keys` grant on a key
+  declared here reads `~ would bind` instead of failing "does not exist". Once applied, a grant on a
+  still-missing key fails loud again.
+- Any other key under `baseline:` is refused. Needs the org custom role `jgdProjectBaseline`
+  (`bootstrap/provisioner-roles.txt`, created by the anchor scripts).
+
+### `deployed_by` also grants `deployerReader` (R13)
+
+Every deployer named in a runtime SA's `deployed_by: [<d>-deployer]` is also bound, on the project,
+to the org custom role `organizations/<id>/roles/deployerReader`, with `<id>` taken from
+`provisioner.scope` (which must be `organizations/<id>` when any `deployed_by` is present, else the
+plan exits). The role is read-only (`run.services.{list,get}`, `run.jobs.{list,get}`,
+`run.revisions.{list,get}`), is defined in the config repo and must exist (a missing role fails the
+plan, like any org custom role). A deployer named on several lines is bound once; dry-run prints
+`~ would bind` for a missing binding and nothing once it is present.
 
 ### `resource_roles` — bind a role on ONE resource, not the whole project
 

@@ -117,10 +117,10 @@ def test_handlers_are_access_only():
     # is the first block whose member is a person, so it took a decision record of its own.
     # `sa_audit` (2026-10-20) is read-only: it reports on every run and never mutates (the
     # scope line is unmoved; see DECISIONS 2026-10-20 and tests/test_repo_links.py).
-    assert set(P.HANDLERS) == {"service_accounts", "act_as", "resource_roles", "principals",
+    assert set(P.HANDLERS) == {"baseline", "service_accounts", "act_as", "resource_roles", "principals",
                                "foreign_members", "wif", "sa_audit", "secret_audit"}
     # `wif` (2026-11-14) prunes only this project's own-pool workloadIdentityUser members.
-    assert set(P.PRUNERS) == {"service_accounts", "act_as", "wif", "resource_roles", "principals",
+    assert set(P.PRUNERS) == {"baseline", "service_accounts", "act_as", "wif", "resource_roles", "principals",
                               "foreign_members", "provisioner", "sa_audit", "secret_audit"}
 
 
@@ -242,6 +242,7 @@ def test_provisioner_kept_roles_reads_shared_file():
         "projects/p/roles/jgdSecretIamAdmin",
         "projects/p/roles/jgdResourceIamAdmin",
         "projects/p/roles/jgdQueueIamAdmin",
+        "projects/p/roles/jgdProjectBaseline",
     }
 
 
@@ -1392,7 +1393,7 @@ def test_principal_grantable_roles_is_seeded_with_exactly_token_creator():
 # ── `{scope}`: provisioner custom roles at the provisioner's REACH ───────────
 def test_kept_roles_with_an_org_scope_name_the_org_roles():
     keep = P.provisioner_kept_roles("my-project", scope="organizations/123")
-    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin"):
+    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdProjectBaseline"):
         assert f"organizations/123/roles/{rid}" in keep, keep
         assert f"projects/my-project/roles/{rid}" not in keep, keep
     assert not any("{" in r for r in keep), keep

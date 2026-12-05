@@ -53,3 +53,8 @@ roles/iam.workloadIdentityPoolAdmin
 # permissions are TESTING-level (gcloud prompts on create/update, and Google may withdraw them),
 # so a problem there cannot block the shared role. Created/reconciled by the anchor scripts.
 {scope}/roles/jgdQueueIamAdmin
+
+# jgdProjectBaseline (ADR-016): enable a declared API and create a declared KMS key ring / key,
+# plus the reads the baseline subsystem needs. It cannot disable an API, delete or destroy a key
+# ring/key/version, change a key, set IAM, or encrypt/decrypt. Created/reconciled by the anchor scripts.
+{scope}/roles/jgdProjectBaseline

@@ -473,11 +473,20 @@ def test_audit_never_removes_anything_without_prune_and_stays_detect_only_with_i
     assert exit_msg and rec.calls == [], (exit_msg, rec.calls)
 
 
+# R13: a deployer also gets the org custom role deployerReader, resolved from provisioner.scope.
+R13 = {"provisioner": {"service_account": "fleet@h.iam.gserviceaccount.com", "scope": "organizations/1"}}
+R13_ROLE = "organizations/1/roles/deployerReader"
+
+
 def _deployer_reads(present, sa_user_for=()):
     """Reads where `iam service-accounts describe <sa>` answers only for SAs in `present`, and an
     SA's own policy already holds serviceAccountUser for the SAs named in `sa_user_for`."""
+    P._ROLE_STATE[R13_ROLE] = True
+
     def reads(args):
         j = " ".join(args)
+        if args[:2] == ["projects", "get-iam-policy"]:
+            return R13_ROLE if sa_user_for else ""
         if args[:3] == ["iam", "service-accounts", "describe"]:
             return next((n for n in present if f"{n}@p." in j), "")
         if "get-iam-policy" in j and "api-run@" in j:
@@ -487,7 +496,7 @@ def _deployer_reads(present, sa_user_for=()):
 
 
 def test_ensure_act_as_binds_the_deployed_by_deployer_on_the_target():
-    rec, out, exit_msg = _run(P.ensure_act_as, _owned_cfg(), _deployer_reads(["api-deployer"]))
+    rec, out, exit_msg = _run(P.ensure_act_as, dict(_owned_cfg(), **R13), _deployer_reads(["api-deployer"]))
     assert exit_msg is None, exit_msg
     adds = [c for c in rec.calls if "add-iam-policy-binding" in c and "api-run@p.iam.gserviceaccount.com" in c]
     assert len(adds) == 1 and "--member=" + DEPLOYER_MEMBER in adds[0], adds
@@ -495,8 +504,8 @@ def test_ensure_act_as_binds_the_deployed_by_deployer_on_the_target():
 
 
 def test_ensure_act_as_deployed_by_is_idempotent_and_counts_as_declared():
-    rec, out, exit_msg = _run(P.ensure_act_as, {"service_accounts": [
-        {"name": "api-run", "deployed_by": ["api-deployer"]}]},
+    rec, out, exit_msg = _run(P.ensure_act_as, dict({"service_accounts": [
+        {"name": "api-run", "deployed_by": ["api-deployer"]}]}, **R13),
         _deployer_reads(["api-deployer"], sa_user_for=["api-deployer"]))
     assert exit_msg is None and rec.calls == [] and "no act_as declared" not in out, (exit_msg, rec.calls, out)
 
@@ -538,12 +547,12 @@ def test_deployed_by_is_only_valid_on_a_run_sa_naming_exactly_its_own_deployer()
 
 def test_deployed_by_deployer_id_must_fit_the_gcp_30_char_limit():
     d = "a" * 22                                    # '<d>-deployer' is 31 chars
-    cfg = {"service_accounts": [{"name": f"{d}-run", "deployed_by": [f"{d}-deployer"]}]}
+    cfg = dict({"service_accounts": [{"name": f"{d}-run", "deployed_by": [f"{d}-deployer"]}]}, **R13)
     rec, out, exit_msg = _run(P.ensure_act_as, cfg, _deployer_reads([f"{d}-deployer"]))
     assert exit_msg and "deployed_by" in exit_msg, (exit_msg, out)
     b = "b" * 10
-    rec, out, exit_msg = _run(P.ensure_act_as, {"service_accounts": [
-        {"name": f"{b}-run", "deployed_by": [f"{b}-deployer"]}]}, _deployer_reads([f"{b}-deployer"]))
+    rec, out, exit_msg = _run(P.ensure_act_as, dict({"service_accounts": [
+        {"name": f"{b}-run", "deployed_by": [f"{b}-deployer"]}]}, **R13), _deployer_reads([f"{b}-deployer"]))
     assert exit_msg is None, exit_msg
 
 
