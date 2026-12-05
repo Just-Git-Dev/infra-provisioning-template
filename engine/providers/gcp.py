@@ -22,6 +22,7 @@ This module owns the `gcloud` seam (`gcloud` mutations / `gout` reads); the
 dry-run gate, fail-loud discipline, and printer live in `engine/core.py` (ADR-003).
 Tests stub `gcloud`/`gout` here (no GCP access needed).
 """
+import datetime
 import json
 import os
 import re
@@ -1210,7 +1211,8 @@ _CLOUDKMS_API = "cloudkms.googleapis.com"
 
 
 def _baseline(cfg):
-    """(apis, kms) from `baseline:`, or None when absent. Invalid config exits at plan time."""
+    """(apis, kms ids, {id: rotation days}) from `baseline:`, or None when absent. A `kms` entry is a
+    bare id or `{id, rotation: <n>d}`. Invalid config exits at plan time."""
     if "baseline" not in cfg:
         return None
     b = cfg["baseline"]
@@ -1223,15 +1225,36 @@ def _baseline(cfg):
     if (not isinstance(apis, list) or not apis
             or not all(isinstance(a, str) and a.strip() for a in apis)):
         sys.exit("baseline: `apis` is required: a non-empty list of service names")
-    if not isinstance(kms, list) or not all(isinstance(k, str) for k in kms):
-        sys.exit("baseline: `kms` must be a list of '<location>/<keyring>/<key>' ids")
-    for k in kms:
-        _kms_ref(k, "p")        # shape check, shared with resource_roles.kms_keys
+    if not isinstance(kms, list):
+        sys.exit("baseline: `kms` must be a list of '<location>/<keyring>/<key>' ids or "
+                 "{id: ..., rotation: <n>d} mappings")
+    ids, rotation = [], {}
+    for entry in kms:
+        if isinstance(entry, dict):
+            if "id" not in entry or set(entry) - {"id", "rotation"}:
+                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation`, nothing else")
+            kid = entry["id"]
+            if "rotation" in entry:
+                rot = entry["rotation"]
+                m = re.fullmatch(r"([0-9]+)d", rot) if isinstance(rot, str) else None
+                if not m or int(m.group(1)) < 1:
+                    sys.exit(f"baseline: kms {kid!r} rotation {rot!r} must be a whole number of days "
+                             f">= 1, written like '90d'")
+                rotation[kid] = int(m.group(1))
+        elif isinstance(entry, str):
+            kid = entry
+        else:
+            sys.exit(f"baseline: kms entry {entry!r} must be an id string or a mapping")
+        if not isinstance(kid, str):
+            sys.exit(f"baseline: kms id {kid!r} must be a string")
+        _kms_ref(kid, "p")      # shape check, shared with resource_roles.kms_keys
+        ids.append(kid)
+    kms = ids
     need = list(_BASELINE_REQUIRED_APIS) + ([_CLOUDKMS_API] if kms else [])
     missing = [a for a in need if a not in apis]
     if missing:
         sys.exit(f"baseline: `apis` must also list {missing} (ADR-016 decision 2)")
-    return list(dict.fromkeys(apis)), list(dict.fromkeys(kms))
+    return list(dict.fromkeys(apis)), list(dict.fromkeys(kms)), rotation
 
 
 def _baseline_keys(cfg):
@@ -1264,13 +1287,24 @@ def _kms_live_list(project, args):
     return {line.rsplit("/", 1)[-1] for line in out.splitlines() if line.strip()}
 
 
+def _warn_rotation_drift(kid, want_days, live_period):
+    """A live key whose rotationPeriod differs from the declared one: a warning naming both values.
+    Never a `~ would`, never a failure, never a mutation (cloudkms.cryptoKeys.update is not granted)."""
+    live_s = int(live_period[:-1]) if re.fullmatch(r"[0-9]+s", live_period or "") else None
+    if (want_days * 86400 if want_days else None) == live_s:
+        return
+    want = f"{want_days}d ({want_days * 86400}s)" if want_days else "none"
+    print(f"::warning::baseline: kms key {kid} rotation drift: declared {want}, live "
+          f"{live_period or 'none'} (reported, never changed)")
+
+
 def ensure_baseline(cfg, project):
     print("baseline:")
     got = _baseline(cfg)
     if got is None:
         c("skip", "no baseline declared")
         return
-    apis, kms = got
+    apis, kms, rotation = got
     live = set(gout(["services", "list", "--enabled", "--format=value(config.name)"],
                     project).split())
     for api in apis:
@@ -1292,15 +1326,23 @@ def ensure_baseline(cfg, project):
             do(["kms", "keyrings", "create", ring, "--location", loc], project,
                f"create kms key ring {ring} ({loc})")
         rings_done.add((loc, ring))
-        key_live = ring_live and bool(gout(["kms", "keys", "describe", key, "--keyring", ring,
-                                            "--location", loc, "--format=value(name)"], project))
+        key_live = ring_live and gout(["kms", "keys", "describe", key, "--keyring", ring,
+                                       "--location", loc, "--format=value(name,rotationPeriod)"],
+                                      project)
         if key_live:
             c("ok", f"kms key {k}")
+            _warn_rotation_drift(k, rotation.get(k), key_live.partition("\t")[2].strip())
         else:
-            # A symmetric encryption key, the only kind the platform uses; no rotation period or
-            # other attribute is reconciled in this version (ADR-016 decision 2).
-            do(["kms", "keys", "create", key, "--keyring", ring, "--location", loc,
-                "--purpose=encryption"], project, f"create kms key {key} ({loc}/{ring})")
+            # A symmetric encryption key, the only kind the platform uses. Rotation is set at
+            # create only (owner ruling 2026-12-05); no other attribute is reconciled.
+            args = ["kms", "keys", "create", key, "--keyring", ring, "--location", loc,
+                    "--purpose=encryption"]
+            if k in rotation:
+                nxt = (datetime.datetime.now(datetime.timezone.utc)
+                       + datetime.timedelta(days=rotation[k])).strftime("%Y-%m-%dT%H:%M:%SZ")
+                args += [f"--rotation-period={rotation[k]}d", f"--next-rotation-time={nxt}"]
+            do(args, project, f"create kms key {key} ({loc}/{ring})"
+                              + (f" rotating every {rotation[k]}d" if k in rotation else ""))
     undeclared = _report_undeclared_kms(project, kms) if kms and kms_on else 0
     print(f"  baseline: examined {len(apis)} API(s), {len(kms)} key(s); "
           f"{undeclared} undeclared live (never removed)")
@@ -1314,7 +1356,7 @@ def prune_baseline(cfg, project):
     if got is None:
         c("skip", "no baseline declared")
         return
-    _apis, kms = got
+    _apis, kms, _rot = got
     live = set(gout(["services", "list", "--enabled", "--format=value(config.name)"],
                     project).split())
     undeclared = _report_undeclared_kms(project, kms) if kms and _CLOUDKMS_API in live else 0

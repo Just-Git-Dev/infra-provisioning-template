@@ -134,7 +134,13 @@ repo). One top-level block per project config; it runs FIRST, before any access 
         - cloudkms.googleapis.com               # required when `kms:` is not empty
       kms:                                   # optional; <location>/<keyring>/<key>, the id format of resource_roles.kms_keys
         - global/app-ring/app-key
+        - {id: global/app-ring/rotating-key, rotation: 90d}   # optional rotation: whole days >= 1
 
+- A `kms` entry is a bare id or `{id, rotation: <n>d}`. Rotation is set at CREATE only: the key gets
+  `--rotation-period=<n>d` and `--next-rotation-time` one period from now. A live key whose
+  `rotationPeriod` differs (including declared-vs-none and the reverse) prints a
+  `::warning::` naming both values; it is never a `~ would`, never fails and is never changed
+  (`cloudkms.cryptoKeys.update` is not granted). A bad rotation value is refused.
 - A missing API is enabled; a missing key ring, then key, is created (symmetric encryption, no other
   attribute is reconciled). A key ring, key or key version is **never deleted or destroyed**, and
   `--prune` is report-only: a live key or ring the config does not name is printed as a warning.

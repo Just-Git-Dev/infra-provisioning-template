@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-33 entries. Newest first.
+34 entries. Newest first.
 
+- [2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)](#2026-12-05--baseline-kms-rotation-is-set-at-create-adr-016-owner-2026-12-05)
 - [2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)](#2026-12-05--baseline-subsystem-and-deployerreader-grant-adr-016-r13)
 - [2026-11-27 — Provisioner custom roles live at the provisioner's reach ({scope}), not in every project](#2026-11-27--provisioner-custom-roles-live-at-the-provisioners-reach-scope-not-in-every-project)
 - [2026-11-27 — foreign_members: a project role for another project's service account](#2026-11-27--foreign_members-a-project-role-for-another-projects-service-account)
@@ -40,6 +41,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)
+
+Owner ruling 2026-12-05 (ADR-016 point 2): KMS rotation is set at create, never fixed afterwards.
+- A `baseline.kms` entry is a bare id or `{id, rotation: <n>d}` (whole days, n >= 1; anything else is refused at plan time).
+- Create passes `--rotation-period=<n>d` and `--next-rotation-time=<now + n days, UTC>`. The key is still a symmetric encryption key.
+- A live key whose `rotationPeriod` differs from the declared one (declared vs none, none vs declared, or two values) prints a `::warning::` with both values. It is not a `~ would`, never fails, and nothing is changed.
+Why: setting rotation at create needs only `cloudkms.cryptoKeys.create`; fixing a live key needs `cloudkms.cryptoKeys.update`, which can change other key settings, so `jgdProjectBaseline` stays at its 12 permissions.
 
 ## 2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)
 
