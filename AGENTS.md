@@ -34,6 +34,10 @@ which pins a **full commit SHA**, not `@v1`.
   single SA) and deliberately does NOT create one — an absent target fails loud. Adding a
   handler that CREATES an app-owned resource crosses the ADR-001 line and needs a decision,
   not just a commit; `tests/test_engine.py::test_handlers_are_access_only` guards the set.
+- **`baseline` is the one owner-ruled resource exception** (ADR-016, in the config repo): a per-project
+  API list and KMS key rings/keys, create/enable only, first in `HANDLERS`, `--prune` report-only. Never
+  add a disable/delete/destroy path to it. A `deployed_by` deployer also gets the org role
+  `deployerReader` (R13), org taken from `provisioner.scope`.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a

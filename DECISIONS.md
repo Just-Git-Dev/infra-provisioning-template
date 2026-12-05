@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-32 entries. Newest first.
+33 entries. Newest first.
 
+- [2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)](#2026-12-05--baseline-subsystem-and-deployerreader-grant-adr-016-r13)
 - [2026-11-27 — Provisioner custom roles live at the provisioner's reach ({scope}), not in every project](#2026-11-27--provisioner-custom-roles-live-at-the-provisioners-reach-scope-not-in-every-project)
 - [2026-11-27 — foreign_members: a project role for another project's service account](#2026-11-27--foreign_members-a-project-role-for-another-projects-service-account)
 - [2026-11-23 — A laptop pre-push check refuses consumer names](#2026-11-23--a-laptop-pre-push-check-refuses-consumer-names)
@@ -39,6 +40,16 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)
+
+Context: Wave 3 of the staging-by-code plan (R8 baseline, R13 deployerReader). Decisions:
+- `baseline:` is a new gcp handler placed FIRST in `HANDLERS` (dict order is run order), with a report-only pruner. Create/enable only: no API is turned off, no key ring/key/version deleted or destroyed, `--prune` included. Config keys exactly `apis` (required; must include cloudresourcemanager, sts, and cloudkms when `kms` is non-empty) and `kms` (`<location>/<keyring>/<key>`); anything else is refused.
+- With `cloudkms` off live, no KMS list is issued (the ADR's "API not enabled" error shape is unverified), so every declared ring/key is "would create". A `resource_roles.kms_keys` grant on a key declared in `baseline.kms` is "would bind" in dry-run only; after an apply a still-missing key fails loud as before.
+- R13: `deployed_by` deployers also get `organizations/<scope-org>/roles/deployerReader` on the project, from `ensure_act_as`, once per deployer. The org comes from `provisioner.scope`; absent or non-org scope exits at plan time rather than skipping, because a silent skip would hide missing access. Six read-only perms (run.services/jobs/revisions list+get as amended 2026-12-05). The role is defined and applied in the config repo, never by this engine; `require_role_exists` guards it.
+- `jgdProjectBaseline` (12 perms per ADR-016 point 5) is added to `provisioner-roles.txt` and to both anchor scripts here, because `--prune provisioner` reads this repo's own copy and would prune an unlisted role. The config repo's own fleet-anchor.sh and `FLEET_READER_PERMS` (reads for the dry-run reader) are NOT touched by this repo.
+- Existing deployed_by tests now carry a `provisioner.scope` (tests/test_repo_links.py): the behaviour change is intended.
+Why not a separate `deployer_reader` handler: the grant is derived from `deployed_by` and needs the same deployer-exists check; one place keeps them in step.
 
 ## 2026-11-27 — Provisioner custom roles live at the provisioner's reach ({scope}), not in every project
 

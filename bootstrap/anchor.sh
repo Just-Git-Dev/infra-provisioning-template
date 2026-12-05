@@ -155,6 +155,15 @@ ensure_custom_role(){ # proj role_id
       title="JGD Queue IAM Admin"
       desc="Manage WHO may access a Cloud Tasks queue. Cannot create, delete, pause or purge a queue, or enqueue. Its permissions are TESTING-level, so gcloud prompts on create/update. Held by the provisioner SA. | $PROVENANCE"
       ;;
+    jgdProjectBaseline)
+      # ADR-016 (project baseline): turn an API on and create a KMS key ring / key, and read them,
+      # nothing more. No serviceusage.services.disable, no *.delete, no cryptoKeyVersions.destroy,
+      # no cryptoKeys.update, no setIamPolicy (jgdResourceIamAdmin covers a key's grants), no
+      # encrypt/decrypt. serviceusage.operations.get is INFERRED (enable waits on an operation).
+      perms="serviceusage.services.enable,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,cloudkms.keyRings.create,cloudkms.keyRings.get,cloudkms.keyRings.list,cloudkms.cryptoKeys.create,cloudkms.cryptoKeys.get,cloudkms.cryptoKeys.list,cloudkms.locations.get,cloudkms.locations.list"
+      title="JGD Project Baseline"
+      desc="Enable a project API and create/read KMS key rings and keys (ADR-016). Cannot disable an API, delete or destroy a key, change one, or use one. Held by the provisioner SA. | $PROVENANCE"
+      ;;
     *)
       err "provisioner-roles.txt names custom role '$id', which this script does not define"
       return 1
