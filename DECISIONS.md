@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-34 entries. Newest first.
+35 entries. Newest first.
 
+- [2026-12-07 — SA audit guards fail only when a declared SA was proven live this run](#2026-12-07--sa-audit-guards-fail-only-when-a-declared-sa-was-proven-live-this-run)
 - [2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)](#2026-12-05--baseline-kms-rotation-is-set-at-create-adr-016-owner-2026-12-05)
 - [2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)](#2026-12-05--baseline-subsystem-and-deployerreader-grant-adr-016-r13)
 - [2026-11-27 — Provisioner custom roles live at the provisioner's reach ({scope}), not in every project](#2026-11-27--provisioner-custom-roles-live-at-the-provisioners-reach-scope-not-in-every-project)
@@ -41,6 +42,16 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-07 — SA audit guards fail only when a declared SA was proven live this run
+
+**Decision.** The two SA-audit guards ("the live service-account list came back EMPTY" and "examined 0 service accounts") fail only when a declared, not-`retire: true` SA was proven live this run. The audit proves it itself with one `describe` per such SA through the normal read helper, so a permission error still exits loud.
+
+**Why.** A brand-new project's config declares SAs that do not exist yet, so its live list is empty and its dry-run failed its own audit on a correct result. Both guards exist to catch a read that silently returned nothing; that is only possible when something is known to be live. The audit must read this itself: `--prune` uses a separate handler list and `--only sa_audit` runs that one handler, so the step that creates SAs is not there to hand it anything.
+
+**Trade-off.** Right after a first apply, a lagging `describe` makes the audit treat a fresh SA as not live and pass; that is the safe direction. No general "could not check" state was built: the engine's read helper already exits on any unexpected error, and empty answers on whole-policy reads truly mean "none".
+
+**Alternatives.** Ask the SA-creation step to pass its result to the audit (not available under `--prune` or `--only`); skip the guards when the list is empty (loses the case they exist for).
 
 ## 2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)
 

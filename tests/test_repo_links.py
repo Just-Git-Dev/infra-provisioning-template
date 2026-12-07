@@ -420,7 +420,17 @@ def test_audit_prune_variant_still_fails_and_is_detect_only_in_both_modes():
 def test_audit_fails_when_it_examines_zero_service_accounts():
     # fleet rule: a check that cannot say how many items it examined is not evidence
     cfg = _role_cfg()
-    rec, out, exit_msg = _run_mode(P.PRUNERS["sa_audit"], cfg, lambda a: "", False)
+    # the declared SAs are live (describe, list) but every policy read comes back empty
+    names = ("repo-admin", "github-rotator", "deployer")
+
+    def reads(a):
+        if a[:3] == ["iam", "service-accounts", "describe"]:
+            return "x"
+        if a[:3] == ["iam", "service-accounts", "list"]:
+            return "\n".join(f"{n}@p.iam.gserviceaccount.com" for n in names)
+        return ""
+
+    rec, out, exit_msg = _run_mode(P.PRUNERS["sa_audit"], cfg, reads, False)
     assert exit_msg and "examined 0" in exit_msg, (exit_msg, out)
 
 

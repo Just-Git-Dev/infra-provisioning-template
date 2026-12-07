@@ -95,6 +95,46 @@ def test_empty_live_list_with_declared_sas_is_an_error_not_zero_orphans():
     assert exc is None and ret[0] == [], (exc, out)
 
 
+def _new_project():
+    """A brand-new project: config declares SAs, none exist yet, so every describe is 'not found'
+    and the live list is empty."""
+    config_root()
+    install(model_gout(live=[], list_returns=""))
+
+
+def test_new_project_passes_the_audit_in_a_normal_run():
+    _new_project()
+    out, exc, _ = call(P.report_service_accounts, CFG, PROJECT)
+    assert exc is None, (exc, out)
+    assert "listed 0 live service account(s), 0 orphan(s)" in out, out
+
+
+def test_new_project_passes_the_audit_under_prune():
+    _new_project()
+    out, exc, _ = call(P.audit_service_accounts, CFG, PROJECT)
+    assert exc is None, (exc, out)
+
+
+def test_new_project_passes_the_audit_under_only_sa_audit():
+    # --only sa_audit runs the one HANDLERS entry (provision.py), with no step that creates SAs
+    _new_project()
+    assert P.HANDLERS["sa_audit"] is P.report_service_accounts
+    out, exc, _ = call(P.HANDLERS["sa_audit"], CFG, PROJECT)
+    assert exc is None, (exc, out)
+
+
+def test_live_declared_sa_with_unreadable_policy_and_nothing_examined_still_fails():
+    config_root()
+    base = model_gout(live=["keeper", "api-run"], list_returns="keeper@x\napi-run@x")
+
+    def gout(args, project=None):
+        return "" if args[:3] == ["iam", "service-accounts", "get-iam-policy"] else base(args, project)
+
+    install(gout)
+    out, exc, _ = call(P.audit_service_accounts, CFG, PROJECT)
+    assert exc is not None and "examined 0 service accounts" in str(exc.code), (exc, out)
+
+
 def test_findings_are_labelled_orphan_and_stray_not_undeclared():
     config_root(allow=["roles/artifactregistry.writer"])
     install(model_gout(live=["keeper", "api-run", "api-deployer", "old-bot", "ghost"],

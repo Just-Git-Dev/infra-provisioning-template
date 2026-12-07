@@ -1598,9 +1598,19 @@ def _declared_sa_grants(cfg, project, base):
     return out
 
 
-def _sa_audit_findings(cfg, project, strict=True):
+def _live_declared_sas(cfg, project):
+    """Names of the declared, not-`retire: true` SAs that `describe` proves live right now. The
+    audit reads this itself: a `--prune` run and `--only sa_audit` run no step that creates SAs,
+    so nothing else can say whether a declared SA exists yet. A new project has none live."""
+    return [sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)
+            and gout(["iam", "service-accounts", "describe", sa_email(sa["name"], project),
+                      "--format=value(email)"], project)]
+
+
+def _sa_audit_findings(cfg, project, strict=True, live=None):
     """([finding, ...], examined) — reads one policy per declared SA; mutates nothing.
     `strict=False` (the add-mode report) downgrades a missing grantable-roles.txt to a warning.
+    `live` is `_live_declared_sas` when the caller already read it; None reads it here.
 
     A (role, member) binding is expected only when config declares that exact pair (owner ruling
     21: one writer per SA policy). There is no same-org allowance: a repo link nobody declared on a
@@ -1675,11 +1685,11 @@ def _sa_audit_findings(cfg, project, strict=True):
         findings += [f"{sa['name']}: {m} holds {role}" for role, m in bad]
         if not bad:
             c("ok", f"{sa['name']}: every binding is declared")
-    findings += _orphan_findings(cfg, project)
+    findings += _orphan_findings(cfg, project, _live_declared_sas(cfg, project) if live is None else live)
     return findings, examined
 
 
-def _orphan_findings(cfg, project):
+def _orphan_findings(cfg, project, live):
     """Live SAs of this project that config does not know. KNOWN = declared, `retire: true`
     (even while still live), named in a `deployed_by` list (a project-made deployer), or the
     anchor SA. EXCLUDED = anything not `<id>@<project>.iam.gserviceaccount.com` (Google-managed
@@ -1693,12 +1703,13 @@ def _orphan_findings(cfg, project):
         known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
     listed = [e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
                               project).splitlines() if e]
-    if not listed and any(not _retired(sa) for sa in sas):
-        # A project with declared, live SAs cannot list zero: that is a read that silently
-        # returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it would be a lie.
+    if not listed and live:
+        # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
+        # read that silently returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it
+        # would be a lie. A new project (no declared SA live yet) legitimately lists none.
         sys.exit(f"sa_audit: the live service-account list for {project} came back EMPTY while "
-                 f"config declares service accounts — the read is not trustworthy, so the orphan "
-                 f"check proves nothing")
+                 f"{len(live)} declared service account(s) exist — the read is not trustworthy, "
+                 f"so the orphan check proves nothing")
     orphans = []
     for e in listed:
         name = e[:-len(suffix)] if e.endswith(suffix) else None
@@ -1739,7 +1750,8 @@ def audit_service_accounts(cfg, project):
     from the grant can also widen it. Like `_audit_scope_grants`, this reports and fails; a human
     decides. A binding is a (role, member) pair; see `_sa_audit_findings` for what is expected."""
     print("audit service_accounts:")
-    findings, examined = _sa_audit_findings(cfg, project)
+    live = _live_declared_sas(cfg, project)
+    findings, examined = _sa_audit_findings(cfg, project, live=live)
     _warn_findings(findings, examined, "not removed by design")
     if findings:
         c("err", "not removed by design — a binding is changed by a human, "
@@ -1751,7 +1763,7 @@ def audit_service_accounts(cfg, project):
                                                    if bindings else "")
                  + (": " if other and not bindings else "; " if other else "")
                  + "; ".join(other))
-    if any(not _retired(sa) for sa in cfg.get("service_accounts") or []) and examined == 0:
+    if live and examined == 0:
         sys.exit("service account audit examined 0 service accounts — nothing readable, "
                  "so it proves nothing")
 
