@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import core
 from core import c
@@ -60,6 +61,83 @@ def do(args, project, describe):
 def undo(args, project, describe):
     """Destructive (removal) gcloud call — withheld in dry-run. Used by --prune."""
     core.undo(lambda: gcloud(args, project=project), describe)
+
+
+# ── bind retry: a bind that races the creation of its service account ───────
+# A just-created SA can be invisible to the IAM surface that binds it for a few seconds, so the
+# first bind fails `INVALID_ARGUMENT: Service account … does not exist` (DECISIONS 2026-12-07, and
+# the create-then-bind race RCA in the topology repo's DECISIONS, 2026-09-06 defect 2). Only a bind
+# naming an SA THIS RUN created is retried; any other error, or an SA that already existed, fails at
+# once. The retry sits inside the closure handed to core.do, so a mutation is counted once and a
+# dry-run (which never creates, so never fills _CREATED) is untouched.
+_CREATED = set()                        # emails of SAs created in this run; reset by ensure_service_accounts
+_BACKOFF = (2, 4, 8, 16, 30, 30)        # seconds between the 7 attempts (90 s in all)
+_sleep = time.sleep                     # seam: tests stub it so they take no real time
+
+
+def _names(arg, email):
+    """Does one gcloud arg name exactly this SA: the bare email, or a `serviceAccount:<email>` member
+    (optionally behind `--member=`)? Exact, not a substring: `run@p…` must not match `api-run@p…`."""
+    return arg in (email, f"serviceAccount:{email}", f"--member=serviceAccount:{email}")
+
+
+def _named_created(args):
+    """Created-this-run SAs that these gcloud args name (as target, member or resource)."""
+    return sorted(e for e in _CREATED if any(_names(a, e) for a in args))
+
+
+def _race_sas(args, stderr):
+    """The created-this-run SAs this bind failure is waiting on; [] means do not retry.
+    `Service account … does not exist` (any bind) -> every created SA the args name. `NOT_FOUND` on a bind
+    ON an SA (`iam service-accounts add-iam-policy-binding <target>`) -> only when that TARGET was created
+    this run: a new member bound on a typo'd or deleted target must fail at once."""
+    if "Service account" in stderr and "does not exist" in stderr:
+        return _named_created(args)
+    if args[:3] == ["iam", "service-accounts", "add-iam-policy-binding"] and "NOT_FOUND" in stderr:
+        return [e for e in _CREATED if _names(args[3], e)]
+    return []
+
+
+def _bind_retrying(args, project):
+    """Run a bind, retrying while it races an SA created in this run; raises CalledProcessError
+    (core.do catches only that type) with a 'waited' note once the attempts are spent."""
+    for n, wait in enumerate(_BACKOFF + (None,), 1):
+        try:
+            return gcloud(args, project=project)
+        except subprocess.CalledProcessError as e:
+            sas = _race_sas(args, e.stderr or "")
+            if not sas:
+                raise
+            if wait is None:
+                e.stderr = (f"{(e.stderr or '').rstrip()}\n"
+                            f"waited {sum(_BACKOFF)} s for {', '.join(sas)} to appear")
+                raise
+            c("skip", f"bind raced new SA {', '.join(sas)}; retry {n}/{len(_BACKOFF)} in {wait}s")
+            _sleep(wait)
+
+
+def bind(args, project, describe):
+    """Mutating `add-iam-policy-binding`, retried for an SA created this run — see above."""
+    core.do(lambda: _bind_retrying(args, project), describe)
+
+
+def _describe_created(args, email):
+    """`gout(args)` for the describe of a resource that is an SA; while it reads absent and the SA was
+    created this run, wait and look again (same schedule). Returns the last read ('' if still absent)."""
+    out = gout(args)
+    for n, wait in enumerate(_BACKOFF, 1):
+        if out or email not in _CREATED:
+            break
+        c("skip", f"{email} not visible yet; retry {n}/{len(_BACKOFF)} in {wait}s")
+        _sleep(wait)
+        out = gout(args)
+    return out
+
+
+def _waited_note(email):
+    """Suffix for the 'does not exist' exit after a describe that was retried, so the message is not
+    mistaken for an instant failure."""
+    return f" (waited {sum(_BACKOFF)} s for {email} to appear: it was created this run)" if email in _CREATED else ""
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -292,6 +370,7 @@ def validate_retired(cfg):
 # ── subsystem handlers ───────────────────────────────────────────────────────
 def ensure_service_accounts(cfg, project):
     print("service_accounts:")
+    _CREATED.clear()    # provider state is not reset by provision.run (unlike core.MUTATIONS)
     validate_retired(cfg)
     for sa in cfg.get("service_accounts", []):
         if _retired(sa):
@@ -327,6 +406,8 @@ def ensure_service_accounts(cfg, project):
             do(["iam", "service-accounts", "create", name,
                 f"--display-name={want_dn}", f"--description={want_desc}"],
                project, f"create sa {email}")
+            if not core.DRY:
+                _CREATED.add(email)     # binds naming it may now race its propagation (see _bind_retrying)
         # One role per call — never a batch. A capability expanding to N roles emits N
         # calls for the hasOnly() reason spelled out above _expand_roles.
         for role in roles:
@@ -334,7 +415,7 @@ def ensure_service_accounts(cfg, project):
             if sa_has_role(project, email, role):
                 c("ok", f"  role {role}")
             else:
-                do(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
+                bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
                     f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
 
 
@@ -376,7 +457,7 @@ def ensure_wif(cfg, project):
             if sa_has_member(project, email, "roles/iam.workloadIdentityUser", member):
                 c("ok", f"  wif {repo} → {sa['name']}")
             else:
-                do(["iam", "service-accounts", "add-iam-policy-binding", email, "--project", project,
+                bind(["iam", "service-accounts", "add-iam-policy-binding", email, "--project", project,
                     "--role=roles/iam.workloadIdentityUser", f"--member={member}"],
                    project, f"  bind wif {repo} → {sa['name']}")
         # Environment-scoped link: only a workflow job running in GitHub environment `env` of
@@ -390,7 +471,7 @@ def ensure_wif(cfg, project):
             if sa_has_member(project, email, "roles/iam.workloadIdentityUser", member):
                 c("ok", f"  wif {repo}@{env} → {sa['name']}")
             else:
-                do(["iam", "service-accounts", "add-iam-policy-binding", email, "--project", project,
+                bind(["iam", "service-accounts", "add-iam-policy-binding", email, "--project", project,
                     "--role=roles/iam.workloadIdentityUser", f"--member={member}"],
                    project, f"  bind wif {repo}@{env} → {sa['name']}")
 
@@ -450,7 +531,7 @@ def ensure_act_as(cfg, project):
             if sa_has_member(project, target, "roles/iam.serviceAccountUser", member):
                 c("ok", f"deployed_by {d} → {sa['name']}")
             else:
-                do(["iam", "service-accounts", "add-iam-policy-binding", target, "--project", project,
+                bind(["iam", "service-accounts", "add-iam-policy-binding", target, "--project", project,
                     "--role=roles/iam.serviceAccountUser", f"--member={member}"],
                    project, f"bind deployed_by {d} → {sa['name']}")
             if d not in reader_done:
@@ -466,7 +547,7 @@ def ensure_act_as(cfg, project):
             if sa_has_member(project, target, "roles/iam.serviceAccountUser", member):
                 c("ok", f"act_as {sa['name']} → {tname}")
             else:
-                do(["iam", "service-accounts", "add-iam-policy-binding", target, "--project", project,
+                bind(["iam", "service-accounts", "add-iam-policy-binding", target, "--project", project,
                     "--role=roles/iam.serviceAccountUser", f"--member={member}"],
                    project, f"bind act_as {sa['name']} → {tname}")
     if not declared:
@@ -792,14 +873,14 @@ def ensure_resource_roles(cfg, project):
     for sa_name, kind, name, ref, roles in declared:
         spec = _RESOURCE_KINDS[kind]
         member = f"serviceAccount:{sa_email(sa_name, project)}"
-        if not gout(spec["args"]("describe", ref, project)):
+        if not _describe_created(spec["args"]("describe", ref, project), ref):
             if kind == "kms_keys" and core.DRY and name in _baseline_keys(cfg):
                 # ADR-016 point 3: the baseline step of THIS run creates the key, so the plan
                 # says "would" instead of failing. Only in dry-run: after a real apply the key
                 # exists, and a still-missing one then fails loud below.
                 for role in roles:
                     require_role_exists(role)
-                    do(spec["args"]("add-iam-policy-binding", ref, project) +
+                    bind(spec["args"]("add-iam-policy-binding", ref, project) +
                        [f"--member={member}", f"--role={role}"],
                        project, f"  bind {role} on {spec['noun']} {name} → {sa_name}")
                 continue
@@ -808,14 +889,14 @@ def ensure_resource_roles(cfg, project):
             raise SystemExit(
                 f"resource_roles: {spec['noun']} {name!r} does not exist in {project}. "
                 f"It is app-owned — create it in the app repo's own bootstrap/ops workflow, "
-                f"then re-run. This provider binds on resources, it never creates them.")
+                f"then re-run. This provider binds on resources, it never creates them." + _waited_note(ref))
         held = {r for r, m in resource_policy(kind, ref, project) if m == member}
         for role in roles:
             require_role_exists(role)
             if role in held:
                 c("ok", f"  {spec['noun']} {name}: {role}")
             else:
-                do(spec["args"]("add-iam-policy-binding", ref, project) +
+                bind(spec["args"]("add-iam-policy-binding", ref, project) +
                    [f"--member={member}", f"--role={role}"],
                    project, f"  bind {role} on {spec['noun']} {name} → {sa_name}")
 
@@ -951,19 +1032,19 @@ def ensure_principals(cfg, project):
         return
     for member, kind, name, ref, roles in declared:
         spec = _RESOURCE_KINDS[kind]
-        if not gout(spec["args"]("describe", ref, project)):
+        if not _describe_created(spec["args"]("describe", ref, project), ref):
             # Same fail-loud rule as ensure_resource_roles: we BIND, never create. A silent
             # skip would make a clean plan a lie about access that does not exist.
             raise SystemExit(
                 f"principals: {spec['noun']} {name!r} does not exist in {project}. Declare it "
                 f"under `service_accounts:` and apply that first — this block binds on an SA, "
-                f"it never creates one.")
+                f"it never creates one." + _waited_note(ref))
         held = {r for r, m in resource_policy(kind, ref, project) if m == member}
         for role in roles:
             if role in held:
                 c("ok", f"  {spec['noun']} {name}: {role} → {member}")
             else:
-                do(spec["args"]("add-iam-policy-binding", ref, project) +
+                bind(spec["args"]("add-iam-policy-binding", ref, project) +
                    [f"--member={member}", f"--role={role}"],
                    project, f"  bind {role} on {spec['noun']} {name} → {member}")
 
@@ -1598,9 +1679,19 @@ def _declared_sa_grants(cfg, project, base):
     return out
 
 
-def _sa_audit_findings(cfg, project, strict=True):
+def _live_declared_sas(cfg, project):
+    """Names of the declared, not-`retire: true` SAs that `describe` proves live right now. The
+    audit reads this itself: a `--prune` run and `--only sa_audit` run no step that creates SAs,
+    so nothing else can say whether a declared SA exists yet. A new project has none live."""
+    return [sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)
+            and gout(["iam", "service-accounts", "describe", sa_email(sa["name"], project),
+                      "--format=value(email)"], project)]
+
+
+def _sa_audit_findings(cfg, project, strict=True, live=None):
     """([finding, ...], examined) — reads one policy per declared SA; mutates nothing.
     `strict=False` (the add-mode report) downgrades a missing grantable-roles.txt to a warning.
+    `live` is `_live_declared_sas` when the caller already read it; None reads it here.
 
     A (role, member) binding is expected only when config declares that exact pair (owner ruling
     21: one writer per SA policy). There is no same-org allowance: a repo link nobody declared on a
@@ -1675,11 +1766,11 @@ def _sa_audit_findings(cfg, project, strict=True):
         findings += [f"{sa['name']}: {m} holds {role}" for role, m in bad]
         if not bad:
             c("ok", f"{sa['name']}: every binding is declared")
-    findings += _orphan_findings(cfg, project)
+    findings += _orphan_findings(cfg, project, _live_declared_sas(cfg, project) if live is None else live)
     return findings, examined
 
 
-def _orphan_findings(cfg, project):
+def _orphan_findings(cfg, project, live):
     """Live SAs of this project that config does not know. KNOWN = declared, `retire: true`
     (even while still live), named in a `deployed_by` list (a project-made deployer), or the
     anchor SA. EXCLUDED = anything not `<id>@<project>.iam.gserviceaccount.com` (Google-managed
@@ -1693,12 +1784,13 @@ def _orphan_findings(cfg, project):
         known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
     listed = [e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
                               project).splitlines() if e]
-    if not listed and any(not _retired(sa) for sa in sas):
-        # A project with declared, live SAs cannot list zero: that is a read that silently
-        # returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it would be a lie.
+    if not listed and live:
+        # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
+        # read that silently returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it
+        # would be a lie. A new project (no declared SA live yet) legitimately lists none.
         sys.exit(f"sa_audit: the live service-account list for {project} came back EMPTY while "
-                 f"config declares service accounts — the read is not trustworthy, so the orphan "
-                 f"check proves nothing")
+                 f"{len(live)} declared service account(s) exist — the read is not trustworthy, "
+                 f"so the orphan check proves nothing")
     orphans = []
     for e in listed:
         name = e[:-len(suffix)] if e.endswith(suffix) else None
@@ -1739,7 +1831,8 @@ def audit_service_accounts(cfg, project):
     from the grant can also widen it. Like `_audit_scope_grants`, this reports and fails; a human
     decides. A binding is a (role, member) pair; see `_sa_audit_findings` for what is expected."""
     print("audit service_accounts:")
-    findings, examined = _sa_audit_findings(cfg, project)
+    live = _live_declared_sas(cfg, project)
+    findings, examined = _sa_audit_findings(cfg, project, live=live)
     _warn_findings(findings, examined, "not removed by design")
     if findings:
         c("err", "not removed by design — a binding is changed by a human, "
@@ -1751,7 +1844,7 @@ def audit_service_accounts(cfg, project):
                                                    if bindings else "")
                  + (": " if other and not bindings else "; " if other else "")
                  + "; ".join(other))
-    if any(not _retired(sa) for sa in cfg.get("service_accounts") or []) and examined == 0:
+    if live and examined == 0:
         sys.exit("service account audit examined 0 service accounts — nothing readable, "
                  "so it proves nothing")
 

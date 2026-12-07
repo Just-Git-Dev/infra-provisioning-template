@@ -436,6 +436,22 @@ and reconcile it before granting, and `fleet-anchor.sh` skips it when granting a
 scope (a project-scoped role does not exist there — it is granted per-project instead).
 Edit the `PROVISIONER_REPO` / `PROJECTS` placeholders (or set `PROVISIONER_REPO` via env).
 
+## Apply behaviour: retries
+
+An apply that creates a service account (SA) and binds roles to it in the same run can hit a short
+lag: the new SA is not yet visible to the bind, which fails with `Service account … does not exist`
+(or `NOT_FOUND` for a bind made on an SA). The engine retries exactly that case.
+
+- **What is retried:** a bind (project role, `act_as` / `deployed_by`, `resource_roles`, `principals`,
+  `wif` binding on the SA) that names an SA **created earlier in this same run** (for a bind made ON an
+  SA, the SA bound on must be the new one), and the existence check that
+  `resource_roles` / `principals` make on such an SA before binding.
+- **How long:** up to 7 attempts, waiting 2, 4, 8, 16, 30 and 30 seconds between them (90 s in all). If
+  the SA still is not visible the run fails with gcloud's error plus `waited 90 s for <sa> to appear`.
+- **Everything else fails at once:** any other error (for example `PERMISSION_DENIED`), and any bind that
+  names an SA that already existed before the run. A dry-run never creates an SA, so it never waits.
+- A retried bind still counts as one mutation.
+
 ## Safety notes
 
 - **Least privilege:** the provisioner GRANTS roles to app SAs via `projectIamAdmin` without
