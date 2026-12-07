@@ -1453,7 +1453,7 @@ SA_NOT_FOUND = "ERROR: (gcloud.iam.service-accounts.add-iam-policy-binding) NOT_
 DENIED = "ERROR: PERMISSION_DENIED: caller lacks iam.serviceAccounts.setIamPolicy"
 
 
-def _race_run(handlers, cfg, fail=None, live=(), lag=None, dry=False):
+def _race_run(handlers, cfg, fail=None, live=(), lag=None, dry=False, seed=()):
     """Run handlers (each `(cfg, project)`) against a stateful gcloud stub. `live` SAs exist before
     the run; `fail(n, args)` returns stderr for the n-th bind call (1-based) or None; `lag` maps an
     email to how many `describe`s still read as absent after its create. Returns the state dict
@@ -1490,6 +1490,7 @@ def _race_run(handlers, cfg, fail=None, live=(), lag=None, dry=False):
     P.gout, P.gcloud, P._sleep = gout, gcloud, st["sleeps"].append
     core.DRY, core.MUTATIONS = dry, 0
     P._CREATED.clear()
+    P._CREATED.update(seed)      # pre-seeded AFTER the helper's own clear: only the handler can drop it
     buf = io.StringIO()
     try:
         with redirect_stdout(buf):
@@ -1551,9 +1552,67 @@ def test_dry_run_never_waits_calls_or_records_a_created_sa():
 
 
 def test_created_set_is_reset_at_the_start_of_each_run():
-    P._CREATED.add("stale@p.iam.gserviceaccount.com")
-    _race_run([P.ensure_service_accounts], {"service_accounts": []})
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), seed=["x@p.iam.gserviceaccount.com"],
+                   fail=_first(RACE), live=["x@p.iam.gserviceaccount.com"])
+    # x existed before this run; a stale seed left over from an earlier run must not make its bind retry
+    assert len(st["binds"]) == 1 and st["sleeps"] == [], (st["binds"], st["sleeps"])
     assert not P._CREATED, P._CREATED
+
+
+def test_bind_on_an_sa_with_only_the_member_new_fails_at_once():
+    # `deployer` is new, the act_as target `runtme` (a typo) never existed: NOT_FOUND is about the target
+    cfg = {"service_accounts": [{"name": "deployer", "act_as": ["runtme"]}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_act_as], cfg,
+                   fail=lambda n, args: SA_NOT_FOUND.format(sa="runtme@p.iam.gserviceaccount.com"))
+    assert st["exit"] and "NOT_FOUND" in st["exit"] and "waited" not in st["exit"], st["exit"]
+    assert len(st["binds"]) == 1 and st["sleeps"] == [], (st["binds"], st["sleeps"])
+
+
+def test_give_up_names_the_sa_actually_waited_for():
+    cfg = {"service_accounts": [{"name": "dep", "act_as": ["run1"]}, {"name": "run1"}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_act_as], cfg,
+                   fail=lambda n, args: SA_NOT_FOUND.format(sa="run1@p.iam.gserviceaccount.com"))
+    assert st["exit"] and "waited 90 s for run1@p.iam.gserviceaccount.com to appear" in st["exit"], st["exit"]
+    assert "dep@p" not in st["exit"].split("waited")[1], st["exit"]
+
+
+def test_retry_matches_the_exact_sa_not_a_longer_name_ending_in_it():
+    # `run` is new; `api-run` existed. A bind naming only api-run must not retry because `run@p…`
+    # is a substring of `serviceAccount:api-run@p…`.
+    cfg = {"service_accounts": [{"name": "run"}, {"name": "api-run", "roles": ["run.admin"]}]}
+    st = _race_run([P.ensure_service_accounts], cfg, live=["api-run@p.iam.gserviceaccount.com"],
+                   fail=lambda n, args: RACE.format(sa="api-run@p.iam.gserviceaccount.com"))
+    assert st["exit"] and "does not exist" in st["exit"] and "waited" not in st["exit"], st["exit"]
+    assert len(st["binds"]) == 1 and st["sleeps"] == [], (st["binds"], st["sleeps"])
+
+
+def test_not_found_on_a_project_or_secret_bind_is_not_retried():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), fail=_first(SA_NOT_FOUND))
+    assert st["exit"] and len(st["binds"]) == 1 and st["sleeps"] == [], st
+    cfg = {"service_accounts": [{"name": "app", "resource_roles": {
+        "secrets": {"s1": ["secretmanager.secretAccessor"]}}}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg,
+                   fail=_first(SA_NOT_FOUND, "app@p.iam.gserviceaccount.com"))
+    assert st["exit"] and len(st["binds"]) == 1 and st["sleeps"] == [], st
+
+
+def test_each_retry_prints_a_line():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), fail=_first(RACE))
+    assert "bind raced new SA x@p.iam.gserviceaccount.com; retry 1/6 in 2s" in st["out"], st["out"]
+
+
+def test_describe_give_up_says_it_waited():
+    sa = "tgt@p.iam.gserviceaccount.com"
+    cfg = {"service_accounts": [
+        {"name": "app", "resource_roles": {"service_accounts": {"tgt": ["iam.serviceAccountUser"]}}},
+        {"name": "tgt"}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg, lag={sa: 99})
+    assert st["sleeps"] == [2, 4, 8, 16, 30, 30], st["sleeps"]
+    assert st["exit"] and f"waited 90 s for {sa} to appear" in st["exit"], st["exit"]
+    cfg = _principals_cfg()
+    st = _race_run([P.ensure_service_accounts, P.ensure_principals], cfg,
+                   lag={"log-reader@p.iam.gserviceaccount.com": 99})
+    assert st["exit"] and "waited 90 s for log-reader@p.iam.gserviceaccount.com to appear" in st["exit"], st["exit"]
 
 
 def test_act_as_bind_retried_with_two_new_sas():
@@ -1630,7 +1689,7 @@ def test_wif_bind_on_a_new_sa_retried():
 
 
 if __name__ == "__main__":
-    fns =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
     for fn in fns:
         try:

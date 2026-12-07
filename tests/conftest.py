@@ -21,7 +21,9 @@ def _clear_created_sas():
     """The gcp provider's created-this-run SA set is module state (the bind retry keys on it);
     clear it around every test so order cannot change a result."""
     import sys
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+    engine = os.path.join(os.path.dirname(__file__), "..", "engine")
+    if engine not in sys.path:
+        sys.path.insert(0, engine)
     from providers import gcp
     gcp._CREATED.clear()
     yield

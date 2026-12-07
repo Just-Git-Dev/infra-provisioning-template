@@ -75,34 +75,44 @@ _BACKOFF = (2, 4, 8, 16, 30, 30)        # seconds between the 7 attempts (90 s i
 _sleep = time.sleep                     # seam: tests stub it so they take no real time
 
 
+def _names(arg, email):
+    """Does one gcloud arg name exactly this SA: the bare email, or a `serviceAccount:<email>` member
+    (optionally behind `--member=`)? Exact, not a substring: `run@p…` must not match `api-run@p…`."""
+    return arg in (email, f"serviceAccount:{email}", f"--member=serviceAccount:{email}")
+
+
 def _named_created(args):
     """Created-this-run SAs that these gcloud args name (as target, member or resource)."""
-    return sorted(e for e in _CREATED if any(e in a for a in args))
+    return sorted(e for e in _CREATED if any(_names(a, e) for a in args))
 
 
-def _is_race(args, stderr):
-    """Does this bind failure look like 'the SA is not visible yet'? A bind ON an SA (`iam
-    service-accounts add-iam-policy-binding`) also reports NOT_FOUND; a project or other-resource bind
-    reports `Service account … does not exist`."""
+def _race_sas(args, stderr):
+    """The created-this-run SAs this bind failure is waiting on; [] means do not retry.
+    `Service account … does not exist` (any bind) -> every created SA the args name. `NOT_FOUND` on a bind
+    ON an SA (`iam service-accounts add-iam-policy-binding <target>`) -> only when that TARGET was created
+    this run: a new member bound on a typo'd or deleted target must fail at once."""
     if "Service account" in stderr and "does not exist" in stderr:
-        return True
-    return args[:2] == ["iam", "service-accounts"] and "NOT_FOUND" in stderr
+        return _named_created(args)
+    if args[:3] == ["iam", "service-accounts", "add-iam-policy-binding"] and "NOT_FOUND" in stderr:
+        return [e for e in _CREATED if _names(args[3], e)]
+    return []
 
 
 def _bind_retrying(args, project):
     """Run a bind, retrying while it races an SA created in this run; raises CalledProcessError
     (core.do catches only that type) with a 'waited' note once the attempts are spent."""
-    sas = _named_created(args)
-    for wait in _BACKOFF + (None,):
+    for n, wait in enumerate(_BACKOFF + (None,), 1):
         try:
             return gcloud(args, project=project)
         except subprocess.CalledProcessError as e:
-            if not sas or not _is_race(args, e.stderr or ""):
+            sas = _race_sas(args, e.stderr or "")
+            if not sas:
                 raise
             if wait is None:
                 e.stderr = (f"{(e.stderr or '').rstrip()}\n"
                             f"waited {sum(_BACKOFF)} s for {', '.join(sas)} to appear")
                 raise
+            c("skip", f"bind raced new SA {', '.join(sas)}; retry {n}/{len(_BACKOFF)} in {wait}s")
             _sleep(wait)
 
 
@@ -115,12 +125,19 @@ def _describe_created(args, email):
     """`gout(args)` for the describe of a resource that is an SA; while it reads absent and the SA was
     created this run, wait and look again (same schedule). Returns the last read ('' if still absent)."""
     out = gout(args)
-    for wait in _BACKOFF:
+    for n, wait in enumerate(_BACKOFF, 1):
         if out or email not in _CREATED:
             break
+        c("skip", f"{email} not visible yet; retry {n}/{len(_BACKOFF)} in {wait}s")
         _sleep(wait)
         out = gout(args)
     return out
+
+
+def _waited_note(email):
+    """Suffix for the 'does not exist' exit after a describe that was retried, so the message is not
+    mistaken for an instant failure."""
+    return f" (waited {sum(_BACKOFF)} s for {email} to appear: it was created this run)" if email in _CREATED else ""
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -872,7 +889,7 @@ def ensure_resource_roles(cfg, project):
             raise SystemExit(
                 f"resource_roles: {spec['noun']} {name!r} does not exist in {project}. "
                 f"It is app-owned — create it in the app repo's own bootstrap/ops workflow, "
-                f"then re-run. This provider binds on resources, it never creates them.")
+                f"then re-run. This provider binds on resources, it never creates them." + _waited_note(ref))
         held = {r for r, m in resource_policy(kind, ref, project) if m == member}
         for role in roles:
             require_role_exists(role)
@@ -1021,7 +1038,7 @@ def ensure_principals(cfg, project):
             raise SystemExit(
                 f"principals: {spec['noun']} {name!r} does not exist in {project}. Declare it "
                 f"under `service_accounts:` and apply that first — this block binds on an SA, "
-                f"it never creates one.")
+                f"it never creates one." + _waited_note(ref))
         held = {r for r, m in resource_policy(kind, ref, project) if m == member}
         for role in roles:
             if role in held:

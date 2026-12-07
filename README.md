@@ -443,7 +443,8 @@ lag: the new SA is not yet visible to the bind, which fails with `Service accoun
 (or `NOT_FOUND` for a bind made on an SA). The engine retries exactly that case.
 
 - **What is retried:** a bind (project role, `act_as` / `deployed_by`, `resource_roles`, `principals`,
-  `wif` member) that names an SA **created earlier in this same run**, and the existence check that
+  `wif` binding on the SA) that names an SA **created earlier in this same run** (for a bind made ON an
+  SA, the SA bound on must be the new one), and the existence check that
   `resource_roles` / `principals` make on such an SA before binding.
 - **How long:** up to 7 attempts, waiting 2, 4, 8, 16, 30 and 30 seconds between them (90 s in all). If
   the SA still is not visible the run fails with gcloud's error plus `waited 90 s for <sa> to appear`.
