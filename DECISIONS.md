@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-35 entries. Newest first.
+36 entries. Newest first.
 
+- [2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)](#2026-12-07--a-bind-that-races-the-creation-of-its-service-account-is-retried-90-s-this-run-sas-only)
 - [2026-12-07 — SA audit guards fail only when a declared SA was proven live this run](#2026-12-07--sa-audit-guards-fail-only-when-a-declared-sa-was-proven-live-this-run)
 - [2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)](#2026-12-05--baseline-kms-rotation-is-set-at-create-adr-016-owner-2026-12-05)
 - [2026-12-05 — baseline subsystem and deployerReader grant (ADR-016, R13)](#2026-12-05--baseline-subsystem-and-deployerreader-grant-adr-016-r13)
@@ -42,6 +43,23 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
+
+**Decision.** A role bind that names a service account (SA) created earlier in the same apply is retried when it fails because GCP cannot see the SA yet: up to 7 attempts, waiting 2, 4, 8, 16, 30 and 30 s between them (90 s), then the run fails with a message naming the SA and saying it waited 90 s. Everything else fails at once, as before.
+
+**Why.** The engine creates an SA and binds roles to it in one run. IAM can lag the create by a few seconds, so the first bind fails `INVALID_ARGUMENT: Service account … does not exist`, the apply stops, and the SA is left with no roles; a re-run succeeds. This was seen live twice (see the create-then-bind race RCA in the topology repo's DECISIONS, 2026-09-06, defect 2). A dry-run cannot catch it, because it never creates the SA.
+
+**Rulings (owner, 2026-12-07).**
+- Only binds naming an SA created earlier in this run are retried; a bind naming a pre-existing SA fails at once (a real typo or a deleted SA must not wait 90 s). The set is kept in `_CREATED`, reset at the top of `ensure_service_accounts` and filled only after a real create, so a dry-run never fills it.
+- Project-level and other-resource binds retry on `Service account` + `does not exist`; binds made ON an SA (`iam service-accounts add-iam-policy-binding`) also retry on `NOT_FOUND`. The ON-an-SA error text has not been observed live; the first real apply is the check.
+- The pre-bind `describe` in `resource_roles` and `principals` gets the same wait for an SA created this run.
+- Sites: SA project roles, `act_as` / `deployed_by`, `resource_roles`, `principals`, `wif` SA bindings. Not the deployer-reader bind (that deployer is made by the project, never this engine).
+- A WIF pool created in the same run may lag the same way; never seen, out of scope.
+
+**How.** The retry runs inside the closure handed to `core.do`, so the mutation is counted once and dry-run is untouched. On giving up it re-raises `CalledProcessError` (the only type `core.do` catches) with the wait note appended to gcloud's own stderr. The wait goes through the `_sleep` seam, which tests stub.
+
+**Alternatives.** Retry every "does not exist" bind (a typo would wait 90 s before failing); a fixed sleep after each create (slows every apply, still a guess); re-run the whole apply on failure (hides real errors).
 
 ## 2026-12-07 — SA audit guards fail only when a declared SA was proven live this run
 

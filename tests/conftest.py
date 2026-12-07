@@ -14,3 +14,15 @@ def _restore_config_root():
         os.environ.pop("PROVISION_CONFIG_ROOT", None)
     else:
         os.environ["PROVISION_CONFIG_ROOT"] = prev
+
+
+@pytest.fixture(autouse=True)
+def _clear_created_sas():
+    """The gcp provider's created-this-run SA set is module state (the bind retry keys on it);
+    clear it around every test so order cannot change a result."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+    from providers import gcp
+    gcp._CREATED.clear()
+    yield
+    gcp._CREATED.clear()

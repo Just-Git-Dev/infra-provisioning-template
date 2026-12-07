@@ -12,6 +12,7 @@ core/provider split is ADR-003.
 import io
 import json
 import os
+import subprocess
 import sys
 from contextlib import redirect_stdout
 
@@ -1446,8 +1447,190 @@ def test_prune_under_an_org_scope_still_removes_an_unrelated_project_role():
     assert "would unbind roles/editor" in out, out
 
 
+# ── bind retry (create-then-bind race; DECISIONS 2026-12-07) ─────────────────
+RACE = "ERROR: (gcloud.projects.add-iam-policy-binding) INVALID_ARGUMENT: Service account {sa} does not exist."
+SA_NOT_FOUND = "ERROR: (gcloud.iam.service-accounts.add-iam-policy-binding) NOT_FOUND: Resource {sa} not found."
+DENIED = "ERROR: PERMISSION_DENIED: caller lacks iam.serviceAccounts.setIamPolicy"
+
+
+def _race_run(handlers, cfg, fail=None, live=(), lag=None, dry=False):
+    """Run handlers (each `(cfg, project)`) against a stateful gcloud stub. `live` SAs exist before
+    the run; `fail(n, args)` returns stderr for the n-th bind call (1-based) or None; `lag` maps an
+    email to how many `describe`s still read as absent after its create. Returns the state dict
+    plus the printed output; SystemExit is captured as st["exit"]."""
+    st = {"live": set(live), "calls": [], "binds": [], "sleeps": [], "exit": None, "lag": dict(lag or {})}
+
+    def gcloud(args, project=None, check=True):
+        st["calls"].append(args)
+        if args[:3] == ["iam", "service-accounts", "create"]:
+            st["live"].add(P.sa_email(args[3], "p"))
+        if "add-iam-policy-binding" in args:
+            st["binds"].append(args)
+            err = fail(len(st["binds"]), args) if fail else None
+            if err:
+                raise subprocess.CalledProcessError(1, ["gcloud"], stderr=err)
+        return _Ok()
+
+    def gout(args, project=None):
+        if args[:2] == ["iam", "service-accounts"] and args[2] == "describe":
+            email = args[3]
+            if email not in st["live"]:
+                return ""
+            if st["lag"].get(email, 0) > 0:
+                st["lag"][email] -= 1
+                return ""
+            if "--format=value(displayName,description)" in args:
+                return email.split("@")[0] + "\t" + P._described("")
+            return email
+        if "describe" in args:
+            return "exists"
+        return ""
+
+    saved = (P.gout, P.gcloud, P._sleep)
+    P.gout, P.gcloud, P._sleep = gout, gcloud, st["sleeps"].append
+    core.DRY, core.MUTATIONS = dry, 0
+    P._CREATED.clear()
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            try:
+                for h in handlers:
+                    h(cfg, "p")
+            except SystemExit as e:
+                st["exit"] = str(e)
+    finally:
+        P.gout, P.gcloud, P._sleep = saved
+        core.DRY = True
+    st["out"], st["mutations"] = buf.getvalue(), core.MUTATIONS
+    return st
+
+
+def _first(err, sa="x@p.iam.gserviceaccount.com"):
+    return lambda n, args: err.format(sa=sa) if n == 1 else None
+
+
+def _sa_cfg(**extra):
+    return {"service_accounts": [{"name": "x", "roles": ["run.admin"], **extra}]}
+
+
+def test_bind_retried_when_it_races_a_new_sa():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), fail=_first(RACE))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2, st["binds"]
+    assert st["sleeps"] == [2], st["sleeps"]
+    assert st["mutations"] == 2, st["mutations"]      # create + ONE bind, however many attempts
+
+
+def test_bind_permission_denied_fails_at_once():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), fail=_first(DENIED))
+    assert st["exit"] and "PERMISSION_DENIED" in st["exit"], st["exit"]
+    assert len(st["binds"]) == 1 and st["sleeps"] == [], (st["binds"], st["sleeps"])
+
+
+def test_bind_gives_up_after_seven_attempts_and_says_it_waited():
+    sa = "x@p.iam.gserviceaccount.com"
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(),
+                   fail=lambda n, args: RACE.format(sa=sa))
+    assert len(st["binds"]) == 7, len(st["binds"])
+    assert st["sleeps"] == [2, 4, 8, 16, 30, 30], st["sleeps"]
+    assert st["exit"] and sa in st["exit"] and "waited 90 s for" in st["exit"], st["exit"]
+    assert "does not exist" in st["exit"], st["exit"]     # gcloud's own text is kept
+
+
+def test_bind_naming_a_preexisting_sa_is_not_retried():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(),
+                   fail=_first(RACE), live=["x@p.iam.gserviceaccount.com"])
+    assert st["exit"] and "does not exist" in st["exit"], st["exit"]
+    assert len(st["binds"]) == 1 and st["sleeps"] == [], (st["binds"], st["sleeps"])
+
+
+def test_dry_run_never_waits_calls_or_records_a_created_sa():
+    st = _race_run([P.ensure_service_accounts], _sa_cfg(), dry=True)
+    assert st["calls"] == [] and st["sleeps"] == [], st
+    assert not P._CREATED, P._CREATED
+
+
+def test_created_set_is_reset_at_the_start_of_each_run():
+    P._CREATED.add("stale@p.iam.gserviceaccount.com")
+    _race_run([P.ensure_service_accounts], {"service_accounts": []})
+    assert not P._CREATED, P._CREATED
+
+
+def test_act_as_bind_retried_with_two_new_sas():
+    cfg = {"service_accounts": [{"name": "dep", "act_as": ["run1"]}, {"name": "run1"}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_act_as], cfg,
+                   fail=_first(SA_NOT_FOUND, "run1@p.iam.gserviceaccount.com"))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+    assert all("run1@p.iam.gserviceaccount.com" in b for b in st["binds"]), st["binds"]
+
+
+def test_resource_role_bind_on_a_secret_retried_for_a_new_sa_member():
+    cfg = {"service_accounts": [{"name": "app", "resource_roles": {
+        "secrets": {"s1": ["secretmanager.secretAccessor"]}}}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg,
+                   fail=_first(RACE, "app@p.iam.gserviceaccount.com"))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+
+
+def test_resource_role_bind_on_a_new_sa_retried_on_not_found():
+    cfg = {"service_accounts": [
+        {"name": "app", "resource_roles": {"service_accounts": {"tgt": ["iam.serviceAccountUser"]}}},
+        {"name": "tgt"}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg,
+                   fail=_first(SA_NOT_FOUND, "tgt@p.iam.gserviceaccount.com"))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+
+
+def test_resource_roles_describe_lag_on_a_new_sa_is_waited_out():
+    cfg = {"service_accounts": [
+        {"name": "app", "resource_roles": {"service_accounts": {"tgt": ["iam.serviceAccountUser"]}}},
+        {"name": "tgt"}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg,
+                   lag={"tgt@p.iam.gserviceaccount.com": 2})
+    assert st["exit"] is None, st["exit"]
+    assert st["sleeps"] == [2, 4], st["sleeps"]
+    assert len(st["binds"]) == 1, st["binds"]
+
+
+def test_resource_roles_describe_of_a_preexisting_missing_sa_still_fails_at_once():
+    cfg = {"service_accounts": [
+        {"name": "app", "resource_roles": {"service_accounts": {"tgt": ["iam.serviceAccountUser"]}}}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg)
+    assert st["exit"] and "does not exist" in st["exit"], st["exit"]
+    assert st["sleeps"] == [], st["sleeps"]
+
+
+def test_principal_bind_on_a_new_sa_retried():
+    cfg = _principals_cfg()
+    cfg["service_accounts"][0]["roles"] = []      # keep the failing bind to the principal's own
+    st = _race_run([P.ensure_service_accounts, P.ensure_principals], cfg,
+                   fail=_first(SA_NOT_FOUND, "log-reader@p.iam.gserviceaccount.com"))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+
+
+def test_principals_describe_lag_on_a_new_sa_is_waited_out():
+    st = _race_run([P.ensure_service_accounts, P.ensure_principals], _principals_cfg(),
+                   lag={"log-reader@p.iam.gserviceaccount.com": 1})
+    assert st["exit"] is None, st["exit"]
+    assert st["sleeps"] == [2], st["sleeps"]
+
+
+def test_wif_bind_on_a_new_sa_retried():
+    cfg = {"project": {"github_org": "org", "gcp_number": "1"},
+           "wif": {"pool": "pl", "provider": "pr"},
+           "service_accounts": [{"name": "x", "wif_repos": ["org/repo"]}]}
+    st = _race_run([P.ensure_service_accounts, P.ensure_wif], cfg,
+                   fail=_first(SA_NOT_FOUND, "x@p.iam.gserviceaccount.com"))
+    assert st["exit"] is None, st["exit"]
+    assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+
+
 if __name__ == "__main__":
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    fns =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
     for fn in fns:
         try:
