@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-36 entries. Newest first.
+37 entries. Newest first.
 
+- [2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)](#2026-12-08--a-just-deleted-retire-true-sa-is-detected-from-the-sa-list-not-its-policy-read-v1151)
 - [2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)](#2026-12-07--a-bind-that-races-the-creation-of-its-service-account-is-retried-90-s-this-run-sas-only)
 - [2026-12-07 — SA audit guards fail only when a declared SA was proven live this run](#2026-12-07--sa-audit-guards-fail-only-when-a-declared-sa-was-proven-live-this-run)
 - [2026-12-05 — baseline KMS rotation is set at create (ADR-016, owner 2026-12-05)](#2026-12-05--baseline-kms-rotation-is-set-at-create-adr-016-owner-2026-12-05)
@@ -43,6 +44,23 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)
+
+**Decision.** A `retire: true` SA that is not in the project's `iam service-accounts list` counts as deleted. The engine never reads its policy or `describe`s it. The SA audit (both variants) and `retire_check` print `deleted, drop the entry`, and `prune act_as` / `prune wif` skip it because there are no members to strip. A retired SA that IS listed is read as before, so a PERMISSION_DENIED there still exits. A declared SA that is not retired and vanishes stays fail-loud. The list is read at most once per call site, and only when a retired SA is met (`_listed_sa_emails`, `_retired_and_unlisted`).
+
+**Why.** GCP answers `describe` / `get-iam-policy` on a soft-deleted SA (deleted, inside its 30-day undelete window) with `PERMISSION_DENIED … (or it may not exist)`. It does this for every caller, the project Owner included. A never-created SA instead returns NOT_FOUND. Both behaviours were observed live in one topology repo's daily `sa-audit` on 2026-12-07. PERMISSION_DENIED is deliberately not in `_ABSENT_MARKERS`, so the fail-loud `gout` exited. Topology ADR-013 §2 promises `deleted, drop the entry` once the SA is gone. The `service-accounts list` read is already fail-loud and already used by the orphan check. On that run it left out the soft-deleted SA.
+
+**Safety.** An EMPTY list is no evidence: gcloud prints `Listed 0 items` with exit 0, which reads as ''. If an empty list counted, a LIVE retired SA would read as deleted. The audit would print `drop the entry` for it, and `prune act_as` / `prune wif` would leave its grants in place with no red. So with an empty list the per-SA read decides, exactly as before this change. A soft-deleted SA in a project that lists nothing at all still exits, which is the honest signal (critic review of the first draft, 2026-12-08).
+
+**RCA.**
+- *Symptom:* the daily `sa-audit` went red the day after a retire run deleted an SA whose `retire: true` stub was still in config. The run exited with `read failed (not an 'absent' result): iam service-accounts get-iam-policy …`. The same failure awaits a re-run of `--retire` (`describe`) and every full `--prune` (`prune act_as`, which runs before `prune wif`).
+- *Root cause:* four sites decided "deleted" from a per-SA read that returns '' only on an absent marker. GCP returns 403, not 404, for a soft-deleted SA.
+- *Why it wasn't caught:* the fakes modelled a deleted SA as an empty read (`model_gout(live=[])`), which is the NOT_FOUND shape. No test ran the real `gout` over a soft-deleted SA, and the first real retire was also the first time an SA reached that state.
+- *Fix:* the list rule above, at all four sites. The first draft missed `prune act_as`; a critic review found it.
+- *Prevention:* `tests/test_retired_soft_deleted.py` runs the real `gout` with GCP's soft-deleted error text (`_retire_fakes.SOFT_DELETED_ERR`). It failed 5/8 before the fix; the `prune act_as`, whole-registry and empty-list tests added after review failed 3/11 the same way. It runs every pruner in registry order, because a crash in an early pruner hides whether a later one is fixed. Its negatives pin that a listed SA's denied read, and a non-retired SA's, still exit.
+
+**Alternatives.** Add PERMISSION_DENIED (or "may not exist") to `_ABSENT_MARKERS`: that would hide real permission faults on every read. Treat a denied read of a retired SA as deleted: that cannot tell a soft-deleted SA from a live one the identity cannot read, which matters to `retire_check`. Apply the list rule to non-retired SAs too: such an SA cannot be re-created for 30 days anyway, so a crash is the honest signal.
 
 ## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
 

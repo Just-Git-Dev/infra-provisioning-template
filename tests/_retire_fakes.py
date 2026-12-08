@@ -66,17 +66,31 @@ def model_gout(live=(), roles=None, extra_listed=(), list_returns=None, projects
     return gout
 
 
-def install_via_gcloud(model, fail_on):
+# What GCP answers on `describe` / `get-iam-policy` of a SOFT-DELETED service account (deleted, still
+# in its 30-day undelete window) — for every caller, the project Owner included. It is NOT one of
+# gcp._ABSENT_MARKERS, so the real gout exits on it (engine DECISIONS 2026-12-08).
+SOFT_DELETED_ERR = ("ERROR: (gcloud.iam.service-accounts.get-iam-policy) PERMISSION_DENIED: Permission "
+                    "'iam.serviceAccounts.getIamPolicy' denied on resource (or it may not exist).")
+
+
+def denied_reads_of(*names, project=PROJECT):
+    """fail_on for install_via_gcloud: `describe` / `get-iam-policy` naming one of these SAs."""
+    emails = {email(n, project) for n in names}
+    return lambda args: (args[:2] == ["iam", "service-accounts"]
+                         and args[2] in ("describe", "get-iam-policy") and args[3] in emails)
+
+
+def install_via_gcloud(model, fail_on, stderr="ERROR: PERMISSION_DENIED"):
     """Use the REAL gout (fail-loud read) over a stubbed gcloud: `model(args, project)` answers
-    reads, and any argv for which `fail_on(args)` is true fails PERMISSION_DENIED. Proves a failed
-    read ends the run instead of reading as an empty (clean) result."""
+    reads, and any argv for which `fail_on(args)` is true fails with `stderr` (PERMISSION_DENIED).
+    Proves a failed read ends the run instead of reading as an empty (clean) result."""
     core.DRY = True
     core.MUTATIONS = 0
     core.STRAY = []
 
     def gcloud(args, project=None, check=True):
         if fail_on(args):
-            raise subprocess.CalledProcessError(1, ["gcloud"] + args, stderr="ERROR: PERMISSION_DENIED")
+            raise subprocess.CalledProcessError(1, ["gcloud"] + args, stderr=stderr)
         return subprocess.CompletedProcess(args, 0, stdout=model(args, project), stderr="")
 
     P.gout = ORIG_GOUT

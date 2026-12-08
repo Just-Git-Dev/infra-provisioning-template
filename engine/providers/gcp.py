@@ -335,6 +335,31 @@ def _retired(sa):
     return sa.get("retire") is True
 
 
+def _listed_sa_emails(project):
+    """Emails `iam service-accounts list` returns for the project (fail-loud read).
+
+    A `retire: true` SA that is NOT listed is deleted: callers report or skip it and never read it.
+    GCP answers `describe` / `get-iam-policy` on a just-deleted (soft-deleted, 30-day undelete
+    window) SA with PERMISSION_DENIED "(or it may not exist)", for every caller, Owner included, and
+    PERMISSION_DENIED is deliberately not an absent marker (DECISIONS 2026-12-08). Only retired SAs
+    use this: a declared live SA that vanishes stays fail-loud."""
+    return {e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
+                            project).splitlines() if e}
+
+
+def _retired_and_unlisted(sa, project, listed):
+    """True when `sa` is `retire: true` and not in the project's SA list. `listed` is a one-item
+    cache (`[None]` at the call site) so the list is read at most once, and only if a retired SA
+    is met. An EMPTY list is no evidence (`Listed 0 items` exits 0 and reads as ''): it returns
+    False, so the caller's own per-SA read decides as before (NOT_FOUND = absent, a denied read
+    exits). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
+    if not _retired(sa):
+        return False
+    if listed[0] is None:
+        listed[0] = _listed_sa_emails(project)
+    return bool(listed[0]) and sa_email(sa["name"], project) not in listed[0]
+
+
 def validate_retired(cfg):
     """Fail the run on a malformed tombstone. A retired SA may carry only name/retire/description/
     reason, may not be the anchor SA, and may not be referenced (act_as, deployed_by,
@@ -1702,8 +1727,12 @@ def _sa_audit_findings(cfg, project, strict=True, live=None):
     declared = _declared_sa_grants(cfg, project, base)
     findings, examined = [], 0
     allow, allow_read = None, False
+    listed = [None]
     for sa in sas:
         email = sa_email(sa["name"], project)
+        if _retired_and_unlisted(sa, project, listed):
+            c("ok", f"{sa['name']}: deleted, drop the entry")
+            continue
         raw = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                     "--format=json"], project)
         if not raw:
@@ -1982,8 +2011,12 @@ def prune_act_as(cfg, project):
         for t in sa.get("act_as") or []:
             wanted.add((deployer, sa_email(t, project)))
     extra = False
+    listed = [None]
     for sa in sas:
         target = sa_email(sa["name"], project)
+        if _retired_and_unlisted(sa, project, listed):
+            c("skip", f"{sa['name']}: retired and deleted, no act_as members to strip")
+            continue
         for member in sa_user_members(project, target):
             if not member.startswith("serviceAccount:"):
                 continue
@@ -2018,8 +2051,12 @@ def prune_wif(cfg, project):
                                    project, prefix)
     wif_user = "roles/iam.workloadIdentityUser"
     extra, n_sas, n_members = False, 0, 0
+    listed = [None]
     for sa in cfg.get("service_accounts", []):
         email = sa_email(sa["name"], project)
+        if _retired_and_unlisted(sa, project, listed):
+            c("skip", f"{sa['name']}: retired and deleted, no wif members to strip")
+            continue
         want = set() if _retired(sa) else {m for r, m in declared.get(sa["name"], ()) if r == wif_user}
         n_sas += 1
         # The JSON policy, not the flattened member list: it keeps conditions. The engine writes
@@ -2086,11 +2123,12 @@ def retire_check(cfg, project):
         return [], []
     anchor = provisioner_identity(cfg, project)[0]
     plan, blocked = [], []
+    listed = [None]
     for sa in marked:
         name, email = sa["name"], sa_email(sa["name"], project)
         if name == PROVISIONER_SA or email == anchor:
             sys.exit(f"retire refused: {email} is the provisioner identity")
-        if not gout(["iam", "service-accounts", "describe", email, "--format=value(email)"], project):
+        if _retired_and_unlisted(sa, project, listed) or not gout(["iam", "service-accounts", "describe", email, "--format=value(email)"], project):
             c("ok", f"{name}: deleted, drop the entry")
             continue
         roles = sa_project_roles(project, email)
