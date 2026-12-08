@@ -111,7 +111,7 @@ def test_scope_reach_binds_scope_custom_roles_at_the_org_not_per_project():
     so a new project under the org needs no per-project step."""
     for mode, env in REACH_MODES:
         out, _ = run_anchor("fleet-anchor.sh", dict(env, HOST_PROJECT="host-project"))
-        for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdProjectBaseline"):
+        for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdGarIamAdmin", "jgdProjectBaseline"):
             needle = "organizations/%s/roles/%s" % (env["ORG_ID"], rid)
             assert needle in out, "REACH=%s: no org binding of %s planned\n%s" % (mode, rid, out)
             assert "projects/%s/roles/%s" % (TARGET, rid) not in out, (
@@ -253,6 +253,21 @@ def test_jgdQueueIamAdmin_permissions_exact_in_both_anchors():
         assert perms == QUEUE_IAM_ADMIN_PERMS, (script, sorted(perms ^ QUEUE_IAM_ADMIN_PERMS))
 
 
+# resource_roles.artifact_repositories (own SAs and foreign members). The two list permissions
+# are for --prune foreign_members' every-repo scan: gcloud lists the project's locations first.
+GAR_IAM_ADMIN_PERMS = {"artifactregistry.repositories.%s" % v
+                       for v in ("get", "getIamPolicy", "setIamPolicy", "list")} | {
+                       "artifactregistry.locations.list"}
+
+
+def test_jgdGarIamAdmin_permissions_exact_in_both_anchors():
+    assert len(GAR_IAM_ADMIN_PERMS) == 5
+    for script in ("anchor.sh", "fleet-anchor.sh"):
+        perms = _custom_role_perms(script, "jgdGarIamAdmin")
+        assert perms == GAR_IAM_ADMIN_PERMS, (script, sorted(perms ^ GAR_IAM_ADMIN_PERMS))
+
+
+
 def test_provisioner_role_set_holds_no_sa_delete_undelete_or_disable():
     kept = _provisioner_role_lines()
     for bad in ("roles/iam.serviceAccountAdmin", "roles/owner", "roles/editor",
@@ -300,7 +315,7 @@ def test_org_reach_creates_scope_roles_at_the_org_and_binds_them_there():
     env = dict(REACH_MODES[0][1], ORG_ID="123", HOST_PROJECT="host-project")
     out, _ = run_anchor("fleet-anchor.sh", env)
     would = _would_lines(out)
-    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdProjectBaseline"):
+    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdGarIamAdmin", "jgdProjectBaseline"):
         assert any("roles create %s " % rid in ln and "--organization=123" in ln for ln in would), (rid, would)
         assert any("organizations add-iam-policy-binding" in ln
                    and "--role=organizations/123/roles/%s" % rid in ln for ln in would), (rid, would)

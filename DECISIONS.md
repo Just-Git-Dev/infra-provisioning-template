@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-37 entries. Newest first.
+38 entries. Newest first.
 
+- [2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository](#2026-12-08--a-foreign-member-may-be-granted-on-named-artifact-registry-repositories-resource_roles-prune-scans-every-repository)
 - [2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)](#2026-12-08--a-just-deleted-retire-true-sa-is-detected-from-the-sa-list-not-its-policy-read-v1151)
 - [2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)](#2026-12-07--a-bind-that-races-the-creation-of-its-service-account-is-retried-90-s-this-run-sas-only)
 - [2026-12-07 — SA audit guards fail only when a declared SA was proven live this run](#2026-12-07--sa-audit-guards-fail-only-when-a-declared-sa-was-proven-live-this-run)
@@ -44,6 +45,50 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository
+
+**Context.** `foreign_members` could grant another project's SA only a PROJECT role. A staging
+project that reads prod's images therefore got `artifactregistry.reader` on every repository in
+prod, not just the one or two it needs. The engine's repo-level path (`resource_roles`) was
+hard-wired to the project's own SAs, and the provisioner held no `artifactregistry.*` permission,
+so it could not write a repository's policy.
+
+**Decision (owner rulings 2026-12-08, Q1-Q4).**
+1. A `foreign_members` entry may carry `resource_roles` beside or instead of `roles`, at least
+   one of the two. Same shape as an own SA's block; many repositories per entry.
+2. Only `artifact_repositories`, and only roles on `foreign-grantable-roles.txt` (and the config
+   root's `grantable-roles.txt`). Any other kind is refused until the owner asks for it.
+3. `--prune foreign_members` lists EVERY Artifact Registry repository in the project, in all
+   locations, and removes a declared member's binding that config no longer lists. A repository
+   config names but the list lacks fails the run before any write. That positive control stops
+   a short or empty list from reading as "nothing to remove".
+4. Migration is add, confirm, remove: apply the repository grant beside the project role, the
+   consumer confirms a deploy, then drop `roles` and prune.
+5. New custom role `jgdGarIamAdmin`: `artifactregistry.repositories.{get,getIamPolicy,
+   setIamPolicy,list}` + `artifactregistry.locations.list`. The last one was added at build time.
+   gcloud's `artifacts repositories list --location=all` calls `projects.locations.list`
+   first (googlecloudsdk command_lib/artifacts/util.py `ListRepositories`, read 2026-12-08), and
+   `list-testable-permissions` shows the permission is supported in custom roles.
+6. Review fixes (critic, same day), all from that gcloud source. `--location=all`, because an
+   omitted location falls back to the `artifacts/location` property and silently lists one
+   location. A new `gout_strict` read fails on "Failed to list repositories": `ListLocationRepos`
+   turns a location's HTTP 5xx into that stderr warning plus an empty list, with exit 0. Repo
+   policies are read as JSON with conditions, conditional bindings are kept, and writes pass
+   `--condition=None`: gcloud refuses a non-interactive add or remove without it once a policy
+   holds a condition. The scan runs only when an entry has `resource_roles` or is a tombstone,
+   so roles-only configs do not newly need the AR API or `jgdGarIamAdmin`. Every repository's
+   existence is checked before ensure's first write.
+7. Rollout: the anchor creates `jgdGarIamAdmin` before any config that uses repository grants
+   runs on this version.
+
+**Alternatives.** Keep project-level grants (rejected: over-broad). Scan only the repositories
+config names (rejected by the owner in Q3: a repository dropped from config would keep its
+grant forever). Put the AR permissions in `jgdResourceIamAdmin` (rejected: a separate role keeps
+the list permissions visible and lets each role be reconciled on its own).
+
+**Not covered.** Own-SA `resource_roles` still reads the flattened policy (no conditions); that
+is existing behaviour, not changed here. Pub/Sub foreign grants stay out of scope.
 
 ## 2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)
 

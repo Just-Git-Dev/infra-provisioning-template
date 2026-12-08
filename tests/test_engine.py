@@ -243,6 +243,7 @@ def test_provisioner_kept_roles_reads_shared_file():
         "projects/p/roles/jgdSecretIamAdmin",
         "projects/p/roles/jgdResourceIamAdmin",
         "projects/p/roles/jgdQueueIamAdmin",
+        "projects/p/roles/jgdGarIamAdmin",
         "projects/p/roles/jgdProjectBaseline",
     }
 
@@ -1394,7 +1395,7 @@ def test_principal_grantable_roles_is_seeded_with_exactly_token_creator():
 # ── `{scope}`: provisioner custom roles at the provisioner's REACH ───────────
 def test_kept_roles_with_an_org_scope_name_the_org_roles():
     keep = P.provisioner_kept_roles("my-project", scope="organizations/123")
-    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdProjectBaseline"):
+    for rid in ("jgdSecretIamAdmin", "jgdResourceIamAdmin", "jgdQueueIamAdmin", "jgdGarIamAdmin", "jgdProjectBaseline"):
         assert f"organizations/123/roles/{rid}" in keep, keep
         assert f"projects/my-project/roles/{rid}" not in keep, keep
     assert not any("{" in r for r in keep), keep

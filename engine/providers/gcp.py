@@ -1140,7 +1140,14 @@ def prune_principals(cfg, project):
 # grant is withdrawn with a tombstone, `{member, reason, revoke: true}` and no roles, the way an
 # SA is retired: ensure binds nothing for it and `--prune foreign_members` removes every
 # unconditional role it still holds. Drop the entry once the prune has run.
-_FOREIGN_KEYS = {"member", "roles", "reason", "revoke"}
+#
+# REPOSITORY GRANTS (owner rulings 2026-12-08): an entry may carry `resource_roles` beside or
+# instead of `roles` — same shape as an own SA's, only the kinds in _FOREIGN_RESOURCE_KINDS, roles
+# checked like project roles. The member bound is the FOREIGN one. `--prune foreign_members`
+# lists EVERY Artifact Registry repo in the project (all locations) and removes a declared
+# member's binding config no longer lists; a configured repo missing from that list fails the run.
+_FOREIGN_KEYS = {"member", "roles", "resource_roles", "reason", "revoke"}
+_FOREIGN_RESOURCE_KINDS = {"artifact_repositories"}
 _FOREIGN_MEMBER_RE = re.compile(r"^serviceAccount:[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9.-]*\.[a-z]+$")
 
 
@@ -1175,9 +1182,63 @@ def _own_identity(member, cfg, project):
     return None
 
 
+def _foreign_role_list(member, roles, where, allow, narrow):
+    """Qualify and check one role list of a foreign entry (project `roles` or one repository's);
+    exits loud on a capability or a role outside either allow-list."""
+    qualified = []
+    for role in roles:
+        if str(role).startswith(_CAPABILITY_PREFIX):
+            raise SystemExit(f"foreign_members: {member}{where}: capability {role!r} is not "
+                             f"allowed here — name each role")
+        q = _qualify(role)
+        if q not in narrow:
+            raise SystemExit(
+                f"foreign_members: {member} would be granted {q}{where}, which is not in the "
+                f"engine's bootstrap/foreign-grantable-roles.txt — widening it is a reviewed change.")
+        if q not in allow:
+            why = (" — every foreign grant must be on both lists" if where else
+                   " — the provisioner could not grant it.")
+            raise SystemExit(
+                f"foreign_members: {member} would be granted {q}{where}, which is not in the config "
+                f"root's bootstrap/grantable-roles.txt{why}")
+        qualified.append(q)
+    return qualified
+
+
+def _foreign_resources(member, block, project, allow, narrow):
+    """A foreign entry's `resource_roles` -> [(kind, name, ref, [qualified roles]), ...].
+    Owner ruling 2026-12-08 (Q2): only the kinds in _FOREIGN_RESOURCE_KINDS."""
+    if not isinstance(block, dict):
+        raise SystemExit(f"foreign_members: {member}: `resource_roles` must be a mapping of "
+                         f"kind -> {{<location>/<repo>: [roles]}}, got {block!r}")
+    out = []
+    for kind, resources in block.items():
+        if kind not in _FOREIGN_RESOURCE_KINDS:
+            raise SystemExit(
+                f"foreign_members: {member}: resource_roles kind {kind!r} is not allowed for a "
+                f"foreign member; allowed: {sorted(_FOREIGN_RESOURCE_KINDS)}. Widening it is an "
+                f"owner decision and an engine change.")
+        if not isinstance(resources, dict) or not resources:
+            raise SystemExit(f"foreign_members: {member}: resource_roles {kind} must map "
+                             f"'<location>/<repo>' to a role list, got {resources!r}")
+        spec = _RESOURCE_KINDS[kind]
+        for name, roles in resources.items():
+            if not isinstance(roles, list) or not roles:
+                raise SystemExit(f"foreign_members: {member}: {spec['noun']} {name} needs a "
+                                 f"non-empty role list")
+            try:
+                ref = spec["ref"](name, project)  # exits loud on a key without a location
+            except SystemExit as e:
+                raise SystemExit(f"foreign_members: {member}: {e}") from None
+            out.append((kind, name, ref, _foreign_role_list(
+                member, roles, f" on {spec['noun']} {name}", allow, narrow)))
+    return out
+
+
 def _declared_foreign_members(cfg, project):
-    """[(member, [qualified roles], revoke), ...] in declaration order; exits loud on a bad
-    entry. A `revoke: true` tombstone wants no roles."""
+    """[(member, [qualified roles], revoke, [(kind, name, ref, [qualified roles])]), ...] in
+    declaration order; exits loud on a bad entry. A `revoke: true` tombstone wants no roles and
+    no resource_roles."""
     entries = cfg.get("foreign_members") or []
     if not entries:
         return []
@@ -1212,33 +1273,22 @@ def _declared_foreign_members(cfg, project):
         if revoke not in (True, False):
             raise SystemExit(f"foreign_members: {member}: `revoke` must be true or false")
         roles = entry.get("roles") or []
+        block = entry.get("resource_roles")
         if revoke:
-            if roles:
+            if roles or block:
                 raise SystemExit(f"foreign_members: {member} is `revoke: true` and still lists "
-                                 f"roles — a tombstone wants nothing; drop `roles`")
-            out.append((member, [], True))
+                                 f"roles or resource_roles — a tombstone wants nothing; drop them")
+            out.append((member, [], True, []))
             continue
-        if not roles:
-            raise SystemExit(f"foreign_members: {member} declares no roles (to withdraw a grant, "
-                             f"set `revoke: true` and run --prune foreign_members)")
-        qualified = []
-        for role in roles:
-            if str(role).startswith(_CAPABILITY_PREFIX):
-                raise SystemExit(f"foreign_members: {member}: capability {role!r} is not "
-                                 f"allowed here — name each role")
-            q = _qualify(role)
-            if q not in narrow:
-                raise SystemExit(
-                    f"foreign_members: {member} would be granted {q}, which is not in the engine's "
-                    f"bootstrap/foreign-grantable-roles.txt — widening it is a reviewed change.")
-            if q not in allow:
-                raise SystemExit(
-                    f"foreign_members: {member} would be granted {q}, which is not in the config "
-                    f"root's bootstrap/grantable-roles.txt — the provisioner could not grant it.")
-            qualified.append(q)
-        for q in qualified:                 # every role checked before the first write
-            require_role_exists(q)
-        out.append((member, qualified, False))
+        resources = _foreign_resources(member, block, project, allow, narrow) if block else []
+        if not roles and not resources:
+            raise SystemExit(f"foreign_members: {member} declares neither `roles` nor "
+                             f"`resource_roles` (to withdraw a grant, set `revoke: true` and run "
+                             f"--prune foreign_members)")
+        qualified = _foreign_role_list(member, roles, "", allow, narrow)
+        for q in set(qualified).union(*(set(r[3]) for r in resources)):
+            require_role_exists(q)          # every role checked before the first write
+        out.append((member, qualified, False, resources))
     return out
 
 
@@ -1259,17 +1309,127 @@ def ensure_foreign_members(cfg, project):
     if not declared:
         c("skip", "no foreign members declared")
         return
-    for member, roles, revoke in declared:
+    # Every repository must exist before the FIRST write of this subsystem, so a typo in one
+    # entry cannot leave an earlier entry's grants half-applied.
+    checked = set()
+    for member, _roles, _revoke, resources in declared:
+        for kind, name, ref, _rroles in resources:
+            spec = _RESOURCE_KINDS[kind]
+            if (kind, name) not in checked and not gout(spec["args"]("describe", ref, project)):
+                raise SystemExit(
+                    f"foreign_members: {member}: {spec['noun']} {name!r} does not exist in "
+                    f"{project}. It is app-owned — create it first; the engine binds on "
+                    f"resources, never creates them.")
+            checked.add((kind, name))
+    for member, roles, revoke, resources in declared:
         if revoke:
             c("skip", f"{member}: revoke: true — nothing bound; --prune foreign_members removes it")
             continue
-        held = _project_member_bindings(project, member)
+        held = _project_member_bindings(project, member) if roles else {}
         for role in roles:
             if None in held.get(role, ()):
                 c("ok", f"  {role} → {member}")
             else:
                 do(["projects", "add-iam-policy-binding", project, f"--member={member}",
                     f"--role={role}", "--condition=None"], project, f"  bind {role} → {member}")
+        for kind, name, ref, rroles in resources:
+            spec = _RESOURCE_KINDS[kind]
+            rheld = {r for r, m, cond in _resource_bindings(kind, ref, project)
+                     if m == member and cond is None}      # a conditional grant is not "held"
+            for role in rroles:
+                if role in rheld:
+                    c("ok", f"  {spec['noun']} {name}: {role} → {member}")
+                else:
+                    bind(spec["args"]("add-iam-policy-binding", ref, project) +
+                         [f"--member={member}", f"--role={role}", "--condition=None"],
+                         project, f"  bind {role} on {spec['noun']} {name} → {member}")
+
+
+def _resource_bindings(kind, ref, project):
+    """Live (role, member, condition expression|None) on one resource. Unlike resource_policy()
+    it keeps conditions: gcloud refuses a non-interactive add/remove without `--condition` on a
+    policy that holds any conditional binding, and a conditional grant is not engine-owned."""
+    raw = gout(_RESOURCE_KINDS[kind]["args"]("get-iam-policy", ref, project) + ["--format=json"])
+    out = []
+    for b in (json.loads(raw).get("bindings") if raw else None) or []:
+        cond = (b.get("condition") or {}).get("expression")
+        for m in b.get("members") or []:
+            out.append((b.get("role"), m, cond))
+    return out
+
+
+_LIST_PARTIAL_MARKER = "Failed to list repositories"
+
+
+def gout_strict(args):
+    """A read with NO absent markers that also fails on gcloud's partial-list warning.
+    `artifacts repositories list` turns a location's HTTP 5xx into a stderr WARNING
+    ("Failed to list repositories for project …") plus an empty result, exit 0
+    (googlecloudsdk command_lib/artifacts/util.py ListLocationRepos) — a short list that would
+    otherwise read as "nothing to remove"."""
+    def run():
+        r = gcloud(args, check=True)
+        if _LIST_PARTIAL_MARKER in (r.stderr or ""):
+            sys.exit(f"read incomplete (gcloud skipped a location): {' '.join(args)}\n"
+                     f"{r.stderr.strip()}")
+        return r.stdout
+    return core.read(run, (), label=" ".join(args))
+
+
+def _list_artifact_repositories(project):
+    """Every AR repository in the project, ALL locations, as `<location>/<repo>` -> full ref.
+    `--location=all` overrides an `artifacts/location` property (which would silently narrow the
+    list to one location); gcloud then lists the project's locations first (needs
+    artifactregistry.locations.list) and each location's repositories."""
+    out = {}
+    raw = gout_strict(["artifacts", "repositories", "list", "--project", project,
+                       "--location=all", "--format=value(name)"])
+    for line in raw.splitlines():
+        parts = line.strip().split("/")
+        if len(parts) == 6 and parts[2] == "locations" and parts[4] == "repositories":
+            out[f"{parts[3]}/{parts[5]}"] = line.strip()
+        elif line.strip():
+            raise SystemExit(f"prune foreign_members: unexpected repository name {line.strip()!r}")
+    return out
+
+
+def _checked_repository_list(declared, project):
+    """The full repository list, read BEFORE any prune write; fails closed if a configured repo
+    is not in it."""
+    repos = _list_artifact_repositories(project)
+    configured = {name for _m, _r, _v, res in declared for k, name, _ref, _rr in res
+                  if k == "artifact_repositories"}
+    missing = sorted(configured - set(repos))
+    if missing:
+        raise SystemExit(
+            f"prune foreign_members: configured repositor{'y' if len(missing) == 1 else 'ies'} "
+            f"{', '.join(missing)} not in the repository list ({len(repos)} listed). A short list "
+            f"would make 'nothing to remove' a lie — check the list permission and the repo.")
+    return repos
+
+
+def _prune_foreign_repositories(declared, repos, project):
+    """Q3 (owner 2026-12-08): on every repository, remove a declared member's binding config no
+    longer lists. Returns True if anything was extra."""
+    wanted = {member: {(name, role) for k, name, _ref, rr in res
+                       if k == "artifact_repositories" for role in rr}
+              for member, _r, _v, res in declared}
+    extra = False
+    for name, ref in sorted(repos.items()):
+        for role, member, cond in _resource_bindings("artifact_repositories", ref, project):
+            if member not in wanted or (name, role) in wanted[member]:
+                continue                       # undeclared member, or still declared → keep
+            if cond is not None:
+                c("skip", f"{member}: conditional binding {role} on repository {name} not "
+                          f"engine-owned, kept")
+                continue
+            extra = True
+            undo(_RESOURCE_KINDS["artifact_repositories"]["args"]("remove-iam-policy-binding", ref,
+                                                                   project) +
+                 [f"--member={member}", f"--role={role}", "--condition=None"],
+                 project, f"unbind {role} on repository {name} from {member}")
+    c("ok", f"examined {len(repos)} repositories for foreign-member bindings")
+    return extra
 
 
 def prune_foreign_members(cfg, project):
@@ -1284,8 +1444,15 @@ def prune_foreign_members(cfg, project):
     if not declared:
         c("skip", "no foreign members declared")
         return
+    # The repository scan runs only when some entry has (or may have had) a repository grant: one
+    # carrying resource_roles, or a tombstone. A roles-only config needs neither the AR API nor
+    # jgdGarIamAdmin. Read BEFORE any write, so a short list fails closed with nothing changed.
+    scan = any(res or revoke for _m, _r, revoke, res in declared)
+    repos = _checked_repository_list(declared, project) if scan else None
+    if not scan:
+        c("skip", "no repository grants declared and no tombstone — repository scan skipped")
     allow, extra = grantable_roles(strict=True), False
-    for member, roles, _revoke in declared:
+    for member, roles, _revoke, _resources in declared:
         for role, conds in sorted(_project_member_bindings(project, member).items()):
             if any(x is not None for x in conds):
                 c("skip", f"{member}: conditional binding {role} not engine-owned, kept")
@@ -1299,6 +1466,8 @@ def prune_foreign_members(cfg, project):
             else:
                 c("err", f"{member}: stray {role} (provisioner cannot remove — IP3)")
                 core.STRAY.append(f"{member}: {role}")
+    if scan:
+        extra = _prune_foreign_repositories(declared, repos, project) or extra
     if not extra:
         c("ok", "no extra foreign-member roles")
 

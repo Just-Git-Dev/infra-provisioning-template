@@ -27,6 +27,7 @@ import core  # noqa: E402,F401
 from providers import gcp as P  # noqa: E402
 from test_repo_links import _run_mode  # noqa: E402
 
+_REAL_GOUT_STRICT = P.gout_strict   # Recorder.install() replaces it; captured at import
 AGENT = "serviceAccount:service-111@serverless-robot-prod.iam.gserviceaccount.com"
 OTHER = "serviceAccount:someone@elsewhere.iam.gserviceaccount.com"
 READER = "roles/artifactregistry.reader"
@@ -293,6 +294,322 @@ def test_service_account_prune_never_touches_a_foreign_member():
     rec, out, msg = _with_allow(lambda: _run_mode(
         P.PRUNERS["service_accounts"], _cfg(), _reads(live), False))
     assert not any(f"--member={AGENT}" in c for c in rec.calls), rec.calls
+
+
+# ── resource_roles on a foreign member: grants on named AR repositories ───────
+# Owner rulings 2026-12-08 (Q1-Q4): an entry may carry `roles`, `resource_roles`, or both;
+# only `artifact_repositories`, only foreign-grantable roles; prune scans EVERY repo.
+
+RELEASER = "serviceAccount:github-releaser@stage-proj.iam.gserviceaccount.com"
+BACKEND, FRONTEND = "asia-southeast1/backend", "asia-southeast1/frontend"
+
+
+def _repo_path(name):
+    loc, repo = name.split("/")
+    return f"projects/p/locations/{loc}/repositories/{repo}"
+
+
+def _rcfg(repos=None, member=RELEASER, roles=None, extra=None):
+    entry = {"member": member, "reason": "staging resolves prod's image digest"}
+    if repos is not None:
+        entry["resource_roles"] = {"artifact_repositories": repos}
+    if roles is not None:
+        entry["roles"] = list(roles)
+    entry.update(extra or {})
+    return {"service_accounts": [{"name": "keeper", "roles": ["run.developer"]}],
+            "foreign_members": [entry]}
+
+
+def _ar_reads(repos, project_bindings=(), list_out=None):
+    """repos: {"<loc>/<repo>": [(role, member[, condition]), ...]} — the live repos and their
+    policies. list_out overrides what `artifacts repositories list` prints."""
+    base = _reads(list(project_bindings))
+    by_path = {_repo_path(n): [tuple(p) + (None,) * (3 - len(p)) for p in pairs]
+               for n, pairs in repos.items()}
+
+    def reads(args):
+        if args[:3] == ["artifacts", "repositories", "list"]:
+            if list_out is not None:
+                return list_out
+            return "\n".join(by_path)
+        if args[:3] == ["artifacts", "repositories", "describe"]:
+            return "exists" if args[3] in by_path else ""
+        if args[:3] == ["artifacts", "repositories", "get-iam-policy"]:
+            pairs = by_path.get(args[3], [])
+            if "--format=json" in args:
+                return json.dumps({"bindings": [
+                    dict({"role": r, "members": [m]},
+                         **({"condition": {"title": "t", "expression": c}} if c else {}))
+                    for r, m, c in pairs]})
+            return "\n".join(f"{r},{m}" for r, m, _c in pairs) or ","
+        return base(args)
+    return reads
+
+
+def _r_ensure(cfg, repos, dry=False, project_bindings=()):
+    return _with_allow(lambda: _run_mode(P.HANDLERS["foreign_members"], cfg,
+                                         _ar_reads(repos, project_bindings), dry))
+
+
+def _r_prune(cfg, repos, dry=False, project_bindings=(), list_out=None):
+    return _with_allow(lambda: _run_mode(P.PRUNERS["foreign_members"], cfg,
+                                         _ar_reads(repos, project_bindings, list_out), dry))
+
+
+def test_resource_roles_binds_on_each_listed_repo_as_the_foreign_member():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"], FRONTEND: ["artifactregistry.reader"]})
+    rec, out, msg = _r_ensure(cfg, {BACKEND: [], FRONTEND: []})
+    assert msg is None, (msg, out)
+    adds = _muts(rec, "add-iam-policy-binding")
+    assert sorted(c[3] for c in adds) == sorted([_repo_path(BACKEND), _repo_path(FRONTEND)]), adds
+    for call in adds:
+        assert call[:3] == ["artifacts", "repositories", "add-iam-policy-binding"], call
+        assert f"--member={RELEASER}" in call and f"--role={READER}" in call, call
+        assert not any("keeper@" in a for a in call), call       # never an own SA's email
+    assert not any(c[:2] == ["projects", "add-iam-policy-binding"] for c in rec.calls), rec.calls
+
+
+def test_resource_roles_is_idempotent_when_held_on_the_repo():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    rec, out, msg = _r_ensure(cfg, {BACKEND: [(READER, RELEASER)]})
+    assert msg is None and rec.calls == [], (msg, rec.calls)
+    assert BACKEND in out
+
+
+def test_resource_roles_dry_run_prints_one_would_line_per_repo_and_mutates_nothing():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"], FRONTEND: ["artifactregistry.reader"]})
+    rec, out, msg = _r_ensure(cfg, {BACKEND: [], FRONTEND: []}, dry=True)
+    assert msg is None and rec.calls == [], (msg, rec.calls)
+    would = [ln for ln in out.splitlines() if "would" in ln]
+    assert len(would) == 2, out
+    assert any(f"repository {BACKEND}" in ln for ln in would), would
+    assert any(f"repository {FRONTEND}" in ln for ln in would), would
+
+
+def test_roles_and_resource_roles_together_bind_both():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]}, roles=["artifactregistry.reader"])
+    rec, out, msg = _r_ensure(cfg, {BACKEND: []})
+    assert msg is None, (msg, out)
+    assert len([c for c in rec.calls if c[:2] == ["projects", "add-iam-policy-binding"]]) == 1
+    assert len([c for c in rec.calls if c[:3] == ["artifacts", "repositories",
+                                                  "add-iam-policy-binding"]]) == 1
+
+
+def _r_refused(cfg, *needles, repos=None):
+    rec, out, msg = _r_ensure(cfg, repos if repos is not None else {BACKEND: []})
+    assert msg is not None, f"expected a loud exit:\n{out}"
+    for n in needles:
+        assert n in msg, (n, msg)
+    assert rec.calls == [], rec.calls
+
+
+def test_resource_roles_refuses_an_own_identity_still():
+    _r_refused(_rcfg({BACKEND: ["artifactregistry.reader"]},
+                     member="serviceAccount:keeper@p.iam.gserviceaccount.com"), "service_accounts")
+
+
+def test_resource_roles_refuses_any_kind_but_artifact_repositories():
+    cfg = _rcfg()
+    cfg["foreign_members"][0]["resource_roles"] = {"secrets": {"db-pass": ["artifactregistry.reader"]}}
+    _r_refused(cfg, "secrets", "artifact_repositories")
+
+
+def test_resource_roles_refuses_a_role_not_foreign_grantable():
+    _r_refused(_rcfg({BACKEND: ["run.developer"]}), "roles/run.developer",
+               "foreign-grantable-roles.txt")
+
+
+def test_resource_roles_refuses_a_capability_and_an_empty_role_list():
+    _r_refused(_rcfg({BACKEND: ["capability:observability-read"]}), "capability")
+    _r_refused(_rcfg({BACKEND: []}), BACKEND)
+
+
+def test_resource_roles_refuses_a_repo_without_location():
+    _r_refused(_rcfg({"backend": ["artifactregistry.reader"]}), "location")
+
+
+def test_resource_roles_refuses_a_missing_repo():
+    _r_refused(_rcfg({BACKEND: ["artifactregistry.reader"]}), "does not exist", repos={})
+
+
+def test_entry_needs_roles_or_resource_roles():
+    _r_refused(_rcfg(), "neither")
+    empty = _rcfg()
+    empty["foreign_members"][0]["resource_roles"] = {}
+    _r_refused(empty, "neither")
+    _r_refused(_rcfg({}), "artifact_repositories", "role list")
+
+
+def test_resource_roles_must_be_a_mapping():
+    cfg = _rcfg()
+    cfg["foreign_members"][0]["resource_roles"] = ["artifact_repositories"]
+    _r_refused(cfg, "resource_roles", "mapping")
+
+
+def test_tombstone_refuses_resource_roles():
+    _r_refused(_rcfg({BACKEND: ["artifactregistry.reader"]}, extra={"revoke": True}), "tombstone")
+
+
+def test_prune_removes_a_dropped_repos_binding_and_keeps_other_members():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    live = {BACKEND: [(READER, RELEASER), (READER, OTHER)],
+            FRONTEND: [(READER, RELEASER), (READER, OTHER)],     # dropped from config
+            "us/other": [("roles/artifactregistry.writer", OTHER)]}
+    rec, out, msg = _r_prune(cfg, live)
+    assert msg is None, (msg, out)
+    rms = _muts(rec, "remove-iam-policy-binding")
+    assert len(rms) == 1, rec.calls
+    assert rms[0][:4] == ["artifacts", "repositories", "remove-iam-policy-binding",
+                          _repo_path(FRONTEND)], rms
+    assert f"--member={RELEASER}" in rms[0] and f"--role={READER}" in rms[0], rms
+    assert "3 repositories" in out, out                          # the count is the evidence
+
+
+def test_prune_removes_an_undeclared_role_on_a_still_declared_repo():
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    live = {BACKEND: [(READER, RELEASER), ("roles/artifactregistry.writer", RELEASER)]}
+    rec, out, msg = _r_prune(cfg, live)
+    assert msg is None, (msg, out)
+    rms = _muts(rec, "remove-iam-policy-binding")
+    assert len(rms) == 1 and "--role=roles/artifactregistry.writer" in rms[0], rec.calls
+
+
+def test_prune_tombstone_removes_every_repo_binding_and_project_role():
+    cfg = _rcfg(extra={"revoke": True})
+    live = {BACKEND: [(READER, RELEASER)], FRONTEND: [(READER, RELEASER), (READER, OTHER)]}
+    rec, out, msg = _r_prune(cfg, live, project_bindings=[(READER, [RELEASER], None)])
+    assert msg is None, (msg, out)
+    repo_rms = [c for c in rec.calls if c[:3] == ["artifacts", "repositories",
+                                                  "remove-iam-policy-binding"]]
+    assert sorted(c[3] for c in repo_rms) == sorted([_repo_path(BACKEND), _repo_path(FRONTEND)])
+    assert all(f"--member={RELEASER}" in c for c in repo_rms), repo_rms
+    assert len([c for c in rec.calls if c[:2] == ["projects", "remove-iam-policy-binding"]]) == 1
+
+
+def test_prune_migration_step_removes_the_project_role_keeps_the_repo_grant():
+    """Q4 step 2: `roles` dropped, `resource_roles` kept → only the project role goes."""
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    rec, out, msg = _r_prune(cfg, {BACKEND: [(READER, RELEASER)]},
+                             project_bindings=[(READER, [RELEASER], None)])
+    assert msg is None, (msg, out)
+    assert len(rec.calls) == 1 and rec.calls[0][:2] == ["projects", "remove-iam-policy-binding"]
+
+
+def test_prune_fails_closed_when_a_configured_repo_is_not_listed():
+    """An empty or partial list (wrong location property, missing permission read as absent) must
+    never read as 'nothing to remove'."""
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    rec, out, msg = _r_prune(cfg, {BACKEND: [(READER, RELEASER)],
+                                   FRONTEND: [(READER, RELEASER)]}, list_out="")
+    assert msg is not None and BACKEND in msg, (msg, out)
+    assert rec.calls == [], rec.calls
+
+
+def test_prune_lists_repos_in_all_locations():
+    seen = []
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    reads = _ar_reads({BACKEND: [(READER, RELEASER)]})
+
+    def spy(args):
+        seen.append(args)
+        return reads(args)
+    _with_allow(lambda: _run_mode(P.PRUNERS["foreign_members"], cfg, spy, False))
+    lists = [a for a in seen if a[:3] == ["artifacts", "repositories", "list"]]
+    assert len(lists) == 1, seen
+    # `all`, not omitted: an `artifacts/location` property would silently narrow an omitted one.
+    assert "--location=all" in lists[0] and "p" in lists[0], lists
+
+
+def test_list_read_fails_on_gcloud_partial_list_warning():
+    """gcloud turns a location's 5xx into a stderr WARNING + empty list, exit 0."""
+    import subprocess
+    real = P.gcloud
+    try:
+        P.gcloud = lambda args, project=None, check=True: subprocess.CompletedProcess(
+            args, 0, "projects/p/locations/us/repositories/a\n",
+            "WARNING: Failed to list repositories for project projects/p/locations/eu\n")
+        try:
+            _REAL_GOUT_STRICT(["artifacts", "repositories", "list"])
+            raise AssertionError("a partial list must fail the read")
+        except SystemExit as e:
+            assert "Failed to list" in str(e), e
+        P.gcloud = lambda args, project=None, check=True: subprocess.CompletedProcess(
+            args, 0, "projects/p/locations/us/repositories/a\n", "Listing items under project p\n")
+        assert _REAL_GOUT_STRICT(["x"]) == "projects/p/locations/us/repositories/a"
+    finally:
+        P.gcloud = real
+
+
+def test_prune_keeps_a_conditional_repo_binding_and_removes_with_condition_none():
+    cond = "request.time < timestamp('2030-01-01T00:00:00Z')"
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    live = {BACKEND: [(READER, RELEASER)],
+            FRONTEND: [(READER, RELEASER, cond), (READER, RELEASER)]}
+    rec, out, msg = _r_prune(cfg, live)
+    assert msg is None, (msg, out)
+    rms = _muts(rec, "remove-iam-policy-binding")
+    assert len(rms) == 1 and "--condition=None" in rms[0], rec.calls
+    assert "conditional binding" in out, out
+
+
+def test_ensure_a_conditional_repo_grant_is_not_held():
+    cond = "request.time < timestamp('2030-01-01T00:00:00Z')"
+    rec, out, msg = _r_ensure(_rcfg({BACKEND: ["artifactregistry.reader"]}),
+                              {BACKEND: [(READER, RELEASER, cond)]})
+    assert msg is None, (msg, out)
+    adds = _muts(rec, "add-iam-policy-binding")
+    assert len(adds) == 1 and "--condition=None" in adds[0], rec.calls
+
+
+def test_prune_roles_only_config_does_not_scan_repositories():
+    """A roles-only config needs neither the AR API nor jgdGarIamAdmin."""
+    seen = []
+    reads = _ar_reads({}, project_bindings=[(READER, [AGENT], None)])
+
+    def spy(args):
+        seen.append(args)
+        return reads(args)
+    rec, out, msg = _with_allow(lambda: _run_mode(P.PRUNERS["foreign_members"], _cfg(), spy, False))
+    assert msg is None, (msg, out)
+    assert not any(a[:2] == ["artifacts", "repositories"] for a in seen), seen
+    assert "scan skipped" in out, out
+
+
+def test_ensure_checks_every_repo_exists_before_the_first_write():
+    cfg = _rcfg({"asia-southeast1/typo": ["artifactregistry.reader"]},
+                roles=["artifactregistry.reader"])
+    first = dict(_cfg()["foreign_members"][0])
+    cfg["foreign_members"].insert(0, first)
+    rec, out, msg = _r_ensure(cfg, {BACKEND: []})
+    assert msg is not None and "typo" in msg, (msg, out)
+    assert rec.calls == [], rec.calls
+
+
+def test_errors_name_the_foreign_member():
+    _r_refused(_rcfg({"backend": ["artifactregistry.reader"]}), f"foreign_members: {RELEASER}",
+               "location")
+
+
+def test_prune_without_foreign_members_lists_nothing():
+    seen = []
+    def spy(args):
+        seen.append(args)
+        return ""
+    _with_allow(lambda: _run_mode(P.PRUNERS["foreign_members"], {"service_accounts": []}, spy, False))
+    assert not any(a[:2] == ["artifacts", "repositories"] for a in seen), seen
+
+
+def test_resource_roles_prune_of_own_sas_never_touches_a_foreign_member():
+    """prune_resource_roles keeps foreign members (it only removes declared own SAs)."""
+    cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
+    cfg["service_accounts"][0]["resource_roles"] = {"artifact_repositories": {BACKEND: ["artifactregistry.writer"]}}
+    keeper = "serviceAccount:keeper@p.iam.gserviceaccount.com"
+    live = {BACKEND: [(READER, RELEASER), (READER, keeper)]}     # keeper's reader: undeclared
+    rec, out, msg = _with_allow(lambda: _run_mode(
+        P.PRUNERS["resource_roles"], cfg, _ar_reads(live), False))
+    assert not any(f"--member={RELEASER}" in c for c in rec.calls), rec.calls
+    # positive control: the pruner did read this repo and removed the own SA's stray grant
+    assert any(f"--member={keeper}" in c for c in rec.calls), rec.calls
 
 
 if __name__ == "__main__":
