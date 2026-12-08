@@ -342,9 +342,7 @@ def _listed_sa_emails(project):
     GCP answers `describe` / `get-iam-policy` on a just-deleted (soft-deleted, 30-day undelete
     window) SA with PERMISSION_DENIED "(or it may not exist)", for every caller, Owner included, and
     PERMISSION_DENIED is deliberately not an absent marker (DECISIONS 2026-12-08). Only retired SAs
-    use this: a declared live SA that vanishes stays fail-loud. If the list wrongly came back empty,
-    a retired SA would read as deleted: retire then deletes nothing (the safe direction), and the
-    audit's empty-list guard in _orphan_findings still exits while declared SAs are live."""
+    use this: a declared live SA that vanishes stays fail-loud."""
     return {e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
                             project).splitlines() if e}
 
@@ -352,12 +350,14 @@ def _listed_sa_emails(project):
 def _retired_and_unlisted(sa, project, listed):
     """True when `sa` is `retire: true` and not in the project's SA list. `listed` is a one-item
     cache (`[None]` at the call site) so the list is read at most once, and only if a retired SA
-    is met."""
+    is met. An EMPTY list is no evidence (`Listed 0 items` exits 0 and reads as ''): it returns
+    False, so the caller's own per-SA read decides as before (NOT_FOUND = absent, a denied read
+    exits). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
     if not _retired(sa):
         return False
     if listed[0] is None:
         listed[0] = _listed_sa_emails(project)
-    return sa_email(sa["name"], project) not in listed[0]
+    return bool(listed[0]) and sa_email(sa["name"], project) not in listed[0]
 
 
 def validate_retired(cfg):
@@ -2011,8 +2011,12 @@ def prune_act_as(cfg, project):
         for t in sa.get("act_as") or []:
             wanted.add((deployer, sa_email(t, project)))
     extra = False
+    listed = [None]
     for sa in sas:
         target = sa_email(sa["name"], project)
+        if _retired_and_unlisted(sa, project, listed):
+            c("skip", f"{sa['name']}: retired and deleted, no act_as members to strip")
+            continue
         for member in sa_user_members(project, target):
             if not member.startswith("serviceAccount:"):
                 continue

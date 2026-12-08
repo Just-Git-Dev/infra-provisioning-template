@@ -15,7 +15,7 @@ from _retire_fakes import (P, PROJECT, SOFT_DELETED_ERR, call, config_root,  # n
                            denied_reads_of, install_via_gcloud, model_gout, runner)
 
 RETIRED = {"name": "old-bot", "retire": True}
-CFG = {"service_accounts": [{"name": "keeper"}, RETIRED]}
+CFG = {"project": {"gcp_id": PROJECT, "github_org": "o"}, "service_accounts": [{"name": "keeper"}, RETIRED]}
 WIF_CFG = {**CFG, "wif": {"pool": "github-actions", "provider": "github"}}
 
 
@@ -65,6 +65,36 @@ def test_c_wif_prune_skips_soft_deleted_retired_sa():
     out, exc, _ = call(P.prune_wif, WIF_CFG, PROJECT)
     assert exc is None, (exc, out)
     assert "unbind wif" not in out, out
+
+
+def test_c_act_as_prune_skips_soft_deleted_retired_sa():
+    _soft_deleted()
+    out, exc, _ = call(P.prune_act_as, CFG, PROJECT)
+    assert exc is None, (exc, out)
+    assert "unbind act_as" not in out, out
+
+
+def test_c_every_pruner_in_registry_order_survives_soft_deleted_retired_sa():
+    """A full `--prune` runs every pruner in order: a crash in an early one hides whether a later
+    one is fixed, so the whole registry runs here, not one `--only`."""
+    _soft_deleted()
+    P._PROJECT_NUMBERS.clear()
+    for name, fn in P.PRUNERS.items():
+        out, exc, _ = call(fn, WIF_CFG, PROJECT)
+        assert exc is None, (name, exc, out)
+
+
+def test_c_empty_list_is_no_evidence_a_retired_sa_is_deleted():
+    """`Listed 0 items` (exit 0) reads as ''. An empty list must not make a LIVE retired SA read as
+    deleted: the per-SA read decides, so a live one is still read (and here, denied → exit)."""
+    for fn in (P.prune_wif, P.prune_act_as, P.retire_check, P.report_service_accounts):
+        P._PROJECT_NUMBERS.clear()
+        config_root()
+        model = model_gout(live=["keeper", "old-bot"], list_returns="")
+        install_via_gcloud(lambda a, p, m=model: m(a, p), denied_reads_of("old-bot"))
+        out, exc, _ = call(fn, WIF_CFG, PROJECT)
+        assert exc is not None and "PERMISSION_DENIED" in str(exc.code), (fn.__name__, exc, out)
+        assert "deleted, drop the entry" not in out, (fn.__name__, out)
 
 
 # d/e. negatives: a LISTED SA whose read is denied is a real failure and still exits
