@@ -55,6 +55,7 @@ tests: venv
 	$(PY) tests/test_custom_role_exists.py
 	$(PY) tests/test_secret_audit.py
 	$(PY) tests/test_retire.py
+	$(PY) tests/test_retired_soft_deleted.py
 	$(PY) tests/test_sa_orphans.py
 	$(PY) tests/test_stray_roles.py
 	$(PY) tests/test_wif_prune.py

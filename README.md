@@ -299,7 +299,9 @@ or `deployed_by` or a `resource_roles.service_accounts` / `principals` target.
   `retire: true`, is live, and holds zero project roles, and it checks every marked SA first and
   deletes nothing if any one still holds a role. Dry-run is the default: the deletion is counted
   and printed `~ would delete`, never performed. An already-absent SA reports
-  `deleted, drop the entry`; drop the entry in a follow-up change.
+  `deleted, drop the entry`; drop the entry in a follow-up change. A retired SA counts as deleted
+  when `iam service-accounts list` leaves it out, because for 30 days after a delete GCP answers its
+  policy read with PERMISSION_DENIED, not NOT_FOUND. `sa_audit` and `prune wif` use the same rule.
 - `sa_audit` reports an **orphan**: a live `<name>@<project>.iam.gserviceaccount.com` that config
   neither declares, nor marks `retire: true`, nor names in a `deployed_by` list. Google-managed
   agents, the default compute SA, `firebase-adminsdk-*` and the anchor SA are excluded. It warns

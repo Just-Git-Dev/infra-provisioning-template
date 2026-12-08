@@ -43,6 +43,8 @@ def _gout(live, cond=None, number=NUM):
         j = " ".join(args)
         if args[:2] == ["projects", "describe"]:
             return number
+        if args[:3] == ["iam", "service-accounts", "list"]:   # every SA in `live` exists
+            return "\n".join(by_email)
         if args[:3] == ["iam", "service-accounts", "get-iam-policy"] and args[3] in by_email:
             members = by_email[args[3]]
             if "--format=json" in args:
