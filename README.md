@@ -269,13 +269,50 @@ foreign_members:                                 # TOP-LEVEL, in the config of t
   member's project, so enable it there first. The engine cannot check another project, so a
   missing member fails at apply, in gcloud.
 
+#### `resource_roles` on a foreign member — grant on named registries, not the whole project
+
+A project role reaches every resource of that type in the project. When the member needs only one
+or two Artifact Registry repositories, grant on those instead. The block has the same shape as an
+own SA's `resource_roles`, and one entry may list many repositories:
+
+```yaml
+foreign_members:
+  - member: serviceAccount:github-releaser@<staging project>.iam.gserviceaccount.com
+    resource_roles:
+      artifact_repositories:
+        asia-southeast1/backend:  [artifactregistry.reader]
+        asia-southeast1/frontend: [artifactregistry.reader]
+    reason: "staging resolves this project's image digests"
+```
+
+- **An entry carries `roles`, `resource_roles`, or both, but at least one of them.** Both at
+  once is the migration step: add the repository grant, confirm the consumer still works, then
+  drop `roles` and run `--prune foreign_members` to remove the project grant.
+- **Only `artifact_repositories` is accepted.** Any other kind fails at plan time until the
+  engine is changed to allow it.
+- **The same role checks as project roles:** each role must be in
+  `bootstrap/foreign-grantable-roles.txt` and in the config root's `grantable-roles.txt`, and
+  no capabilities.
+- **Each key is `<location>/<repo>`**, and the repository must exist. A bare name or a missing
+  repository fails loud. The engine never creates a repository.
+- Dry-run prints one `~ would bind <role> on repository <location>/<repo>` line per missing grant.
+- **The provisioner needs the `jgdGarIamAdmin` custom role** (see Safety notes).
+
 `--prune foreign_members` removes an unconditional role only when the member is declared here and
 the role is not. It never touches an undeclared member, and it keeps conditional bindings. A role
 the provisioner cannot remove is reported as a stray, and the prune fails.
 
+For repositories, prune lists **every** Artifact Registry repository in the project (in all
+locations), not just the ones config names. On each one it removes any binding a declared foreign
+member holds that config does not list, so a repository dropped from `resource_roles` loses its
+grant too. It prints how many repositories it examined. If a repository that config names is not
+in that list, prune fails rather than report nothing to remove. A failed list call fails the
+run in the same way. Other members on those repositories are never touched.
+
 **To withdraw a grant, do not delete the entry.** That would orphan the binding, because prune
-touches only declared members. Replace `roles` with `revoke: true`, keep `member` and `reason`,
-and run `--prune foreign_members`. Then drop the entry. A member SA that was already deleted
+touches only declared members. Replace `roles` and `resource_roles` with `revoke: true`, keep
+`member` and `reason`, and run `--prune foreign_members`. That removes the member's project roles
+and its bindings on every repository. Then drop the entry. A member SA that was already deleted
 shows up as `deleted:serviceAccount:…`; no entry matches that form, so a human removes it.
 
 ### `retire: true` — mark a service account for deletion
@@ -475,7 +512,12 @@ lag: the new SA is not yet visible to the bind, which fails with `Service accoun
   `.kms_keys` need). `jgdQueueIamAdmin` holds exactly `cloudtasks.queues.{get,getIamPolicy,setIamPolicy}`
   for `resource_roles.cloudtasks_queues`. It is separate because two of those permissions are
   TESTING-level: `gcloud iam roles create|update` prompts for confirmation, and if Google withdraws
-  one only the queue role is affected, not the shared role. Project-scoped, so the org scope audit is unaffected. Trade-off: `setIamPolicy` on a
+  one only the queue role is affected, not the shared role. `jgdGarIamAdmin` holds exactly
+  `artifactregistry.repositories.{get,getIamPolicy,setIamPolicy,list}` and
+  `artifactregistry.locations.list`, for `resource_roles.artifact_repositories` (own SAs and
+  foreign members). The two list permissions are for `--prune foreign_members`, which lists every
+  repository in every location: gcloud lists the locations first. It cannot create, delete, push to
+  or pull from a repository. Project-scoped, so the org scope audit is unaffected. Trade-off: `setIamPolicy` on a
   resource lets the provisioner grant ANY role on it, and the `grantable-roles.txt` condition
   does not reach resource-level grants (same as secrets).
 - **`principals` is guarded by a FILE, not by IAM.** `modifiedGrantsByRole` — the IAM Condition

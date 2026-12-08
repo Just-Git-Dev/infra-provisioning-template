@@ -195,6 +195,15 @@ ensure_custom_role(){ # scope-flag role_id   (scope-flag: --project=<id> | --org
       title="JGD Queue IAM Admin"
       desc="Manage WHO may access a Cloud Tasks queue. Cannot create, delete, pause or purge a queue, or enqueue. Its permissions are TESTING-level, so gcloud prompts on create/update. Held by the provisioner SA. | $PROVENANCE"
       ;;
+    jgdGarIamAdmin)
+      # Exactly what the engine needs to manage IAM ON an Artifact Registry repository
+      # (resource_roles artifact_repositories, own SAs and foreign members), and nothing more.
+      # The two list permissions serve --prune foreign_members, which scans every repository in
+      # every location (gcloud lists the locations first). See DECISIONS.md 2026-12-08.
+      perms="artifactregistry.repositories.get,artifactregistry.repositories.getIamPolicy,artifactregistry.repositories.setIamPolicy,artifactregistry.repositories.list,artifactregistry.locations.list"
+      title="JGD Registry IAM Admin"
+      desc="Manage WHO may access an Artifact Registry repository, and list repositories. Cannot create, delete, push to or pull from one. Held by the provisioner SA. | $PROVENANCE"
+      ;;
     jgdProjectBaseline)
       # ADR-016 (project baseline): turn an API on and create a KMS key ring / key, and read them,
       # nothing more. No serviceusage.services.disable, no *.delete, no cryptoKeyVersions.destroy,

@@ -54,6 +54,13 @@ roles/iam.workloadIdentityPoolAdmin
 # so a problem there cannot block the shared role. Created/reconciled by the anchor scripts.
 {scope}/roles/jgdQueueIamAdmin
 
+# jgdGarIamAdmin: manage WHO may access an Artifact Registry repository (resource_roles
+# artifact_repositories, for own SAs and foreign members): repositories.get + getIamPolicy +
+# setIamPolicy + list, and locations.list. The list permissions let --prune foreign_members scan
+# every repository in every location. It cannot create, delete, push to or pull from a
+# repository. Created/reconciled by the anchor scripts.
+{scope}/roles/jgdGarIamAdmin
+
 # jgdProjectBaseline (ADR-016): enable a declared API and create a declared KMS key ring / key,
 # plus the reads the baseline subsystem needs. It cannot disable an API, delete or destroy a key
 # ring/key/version, change a key, set IAM, or encrypt/decrypt. Created/reconciled by the anchor scripts.
