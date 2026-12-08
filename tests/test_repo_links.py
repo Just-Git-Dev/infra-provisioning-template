@@ -67,6 +67,7 @@ class Recorder:
     def install(self):
         core.DRY = False
         P.gout = lambda args, project=None: self.reads(args)
+        P.gout_strict = lambda args: self.reads(args)
 
         def fake_gcloud(args, project=None, check=True):
             self.calls.append(list(args))

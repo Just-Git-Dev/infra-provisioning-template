@@ -302,12 +302,21 @@ foreign_members:
 the role is not. It never touches an undeclared member, and it keeps conditional bindings. A role
 the provisioner cannot remove is reported as a stray, and the prune fails.
 
-For repositories, prune lists **every** Artifact Registry repository in the project (in all
-locations), not just the ones config names. On each one it removes any binding a declared foreign
-member holds that config does not list, so a repository dropped from `resource_roles` loses its
-grant too. It prints how many repositories it examined. If a repository that config names is not
-in that list, prune fails rather than report nothing to remove. A failed list call fails the
-run in the same way. Other members on those repositories are never touched.
+For repositories, prune lists **every** Artifact Registry repository in the project
+(`--location=all`), not just the ones config names. On each one it removes any unconditional
+binding a declared foreign member holds that config does not list, so a repository dropped from
+`resource_roles` loses its grant too. It prints how many repositories it examined. Prune fails,
+before it changes anything, if a repository that config names is not in that list, if the list
+call fails, or if gcloud warns that it skipped a location. gcloud reports a location's server
+error only as a warning and still exits 0. Other members on those repositories are never touched.
+Conditional bindings are reported and kept.
+
+The scan runs only when some entry carries `resource_roles` or is a `revoke: true` tombstone. A
+config with only project `roles` needs neither the Artifact Registry API nor `jgdGarIamAdmin`.
+
+**Rollout order:** create `jgdGarIamAdmin` at the provisioner's reach (run the anchor) before any
+config that uses repository grants runs on this engine version. Without the role, ensure and prune
+fail with PERMISSION_DENIED.
 
 **To withdraw a grant, do not delete the entry.** That would orphan the binding, because prune
 touches only declared members. Replace `roles` and `resource_roles` with `revoke: true`, keep
