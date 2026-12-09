@@ -206,7 +206,7 @@ ensure_custom_role(){ # proj role_id
 project_has_role(){ # proj role member
   g projects get-iam-policy "$1" --flatten='bindings[].members' \
     --filter="bindings.role=$2 AND bindings.members=$3" \
-    --format='value(bindings.role)' 2>/dev/null | grep -qx "$2"
+    --format='value(bindings.role)' 2>/dev/null | grep -x "$2" >/dev/null
 }
 
 anchor_one(){
@@ -291,7 +291,7 @@ anchor_one(){
   local member="principalSet://iam.googleapis.com/projects/${num}/locations/global/workloadIdentityPools/${POOL_ID}/attribute.repository/${PROVISIONER_REPO}"
   if g iam service-accounts get-iam-policy "$sa" --project="$proj" --flatten='bindings[].members' \
        --filter="bindings.role=roles/iam.workloadIdentityUser AND bindings.members=$member" \
-       --format='value(bindings.role)' 2>/dev/null | grep -q .; then
+       --format='value(bindings.role)' 2>/dev/null | grep . >/dev/null; then
     ok "wif impersonation binding"
   else
     do_or_dry g iam service-accounts add-iam-policy-binding "$sa" --project="$proj" \

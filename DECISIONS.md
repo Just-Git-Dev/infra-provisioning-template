@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-38 entries. Newest first.
+39 entries. Newest first.
 
+- [2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)](#2026-12-09--anchor-scripts-gcloud--grep--q-under-pipefail-read-a-bound-role-as-absent-sigpipe-race)
 - [2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository](#2026-12-08--a-foreign-member-may-be-granted-on-named-artifact-registry-repositories-resource_roles-prune-scans-every-repository)
 - [2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)](#2026-12-08--a-just-deleted-retire-true-sa-is-detected-from-the-sa-list-not-its-policy-read-v1151)
 - [2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)](#2026-12-07--a-bind-that-races-the-creation-of-its-service-account-is-retried-90-s-this-run-sas-only)
@@ -45,6 +46,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)
+
+- **Symptom:** the anchor dry-run tests (and, in principle, a real anchor run) intermittently read a role that IS bound as absent, so a legacy-binding removal was skipped or a grant re-announced.
+- **Root cause:** the bootstrap scripts run under `set -o pipefail` and tested bindings with `gcloud ... | grep -qx ROLE`. `grep -q` exits at its first match and closes the pipe; if gcloud is still writing the rest of the policy it dies of SIGPIPE (141), and pipefail then fails the whole pipeline although the match was found. Whether it happens depends on write timing.
+- **Why it wasn't caught:** the stubbed gcloud wrote its whole answer in one burst, so grep never closed the pipe early; the race needs a producer that writes in chunks, which no test modelled.
+- **Fix:** every `gcloud ... | grep -q` in `bootstrap/anchor.sh` and `bootstrap/fleet-anchor.sh` now reads `grep ... >/dev/null`, which reads to EOF (the `project_has_role`, `folder_has_role`, `org_has_role` helpers and the two workload-identity binding checks). Left as is: `grep -qx ... <<<"$var"` and `printf ... "$have" | grep -qx` (the producer is a shell builtin writing a small buffer in one write, no SIGPIPE) and the `ci.yml` `shellcheck --version | grep -qx` (single short write).
+- **Prevention:** `tests/test_anchor.py` gains a chunked-write gcloud stub (`STUB_SLOW_READ`) that forces the race on every run, and a static test banning `2>/dev/null | grep -q...` in `bootstrap/*.sh`.
 
 ## 2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository
 
