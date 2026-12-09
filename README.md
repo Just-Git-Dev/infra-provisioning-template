@@ -360,7 +360,17 @@ A consumer config that is missing, or that has no `project.gcp_id`, fails the ru
 also removes a foreign-grantable binding held by any identity of a consumer project (its SAs, its
 Cloud Run agent) that is neither derived nor hand-declared. A deployer dropped from the consumer
 config therefore loses read on the next prune, with no tombstone needed. Conditional bindings are
-kept.
+kept. A derived member is declared only for the image read, so prune never removes a project role
+it holds for any other reason.
+
+**Dropping a whole consumer.** Do not delete the entry: once it is gone, its identities are
+neither derived nor owned, and their grants would be orphaned. Replace it with
+`{project: <key>, revoke: true}` (no `repositories`). Ensure binds nothing for it, and
+`--prune foreign_members` withdraws every repository grant its identities hold here. Drop the
+tombstone once the prune has run.
+
+**Order.** The reader set changes only when the PROD project is applied. After adding a deployer
+to the consumer config, apply the consumer first, so its SA exists, then apply prod.
 
 **Read-back.** After an apply, the engine asks Policy Troubleshooter for each derived member's
 effective `artifactregistry.repositories.downloadArtifacts` on each repository. It prints

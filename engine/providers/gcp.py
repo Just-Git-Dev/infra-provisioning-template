@@ -1325,7 +1325,14 @@ def _declared_foreign_members(cfg, project, derived_out=None):
 # ensure binds them and `--prune foreign_members` treats them as declared. A member derived here
 # may not also be hand-declared: one source per grant. Q4: `deployed_by`/`act_as` in our own
 # configs are the only source of deploy identities.
-_IMAGE_CONSUMER_KEYS = {"project", "repositories"}
+#
+# A derived member is declared ONLY for the image read: prune never removes a project role it
+# holds for another reason (only foreign-grantable roles are this block's). To drop a whole
+# consumer, replace its entry with `{project: <key>, revoke: true}` (no repositories): nothing is
+# bound, and prune withdraws every foreign-grantable repository binding of that project's
+# identities. Drop the tombstone once the prune has run. ORDER: the prod grant set changes only
+# when PROD is applied, so apply the consumer first (its SAs must exist), then prod.
+_IMAGE_CONSUMER_KEYS = {"project", "repositories", "revoke"}
 _IMAGE_READER = "artifactregistry.reader"
 
 
@@ -1336,16 +1343,28 @@ def _consumer_config(key):
                          f"under <config-root>/projects/ (set --config-root)")
     with open(path) as fh:
         ccfg = yaml.safe_load(fh) or {}
-    gcp = ccfg if "targets" not in ccfg else next(
-        (t for t in ccfg["targets"] or [] if t.get("kind") == "gcp"), {})
+    # A target without `kind` is gcp (provision.targets_of); exactly one gcp target is supported.
+    gcps = [ccfg] if "targets" not in ccfg else [
+        t for t in ccfg["targets"] or [] if (t or {}).get("kind", "gcp") == "gcp"]
+    if len(gcps) > 1:
+        raise SystemExit(f"image_consumers: {key}: {path} has {len(gcps)} gcp targets; "
+                         f"exactly one is supported")
+    gcp = gcps[0] if gcps else {}
     pid = ((gcp.get("project") or {}).get("gcp_id") or "")
     if not pid:
         raise SystemExit(f"image_consumers: {key}: {path} has no project.gcp_id")
     return pid, gcp
 
 
-def _image_readers(ccfg, pid):
+def _image_readers(ccfg, pid, key):
     """{member: why} — the deploy identities of a consumer config (the rule above)."""
+    try:
+        return _image_readers_of(ccfg, pid)
+    except SystemExit as e:             # a malformed consumer SA: say where it came from
+        raise SystemExit(f"image_consumers: {key}: in projects/{key}/config.yaml: {e}") from None
+
+
+def _image_readers_of(ccfg, pid):
     live = [sa for sa in ccfg.get("service_accounts") or [] if not _retired(sa)]
     runs = {sa["name"] for sa in live if str(sa.get("name") or "").endswith("-run")}
     out = {f"serviceAccount:service-{_project_number(pid)}@serverless-robot-prod.iam."
@@ -1383,13 +1402,24 @@ def _derived_foreign_members(cfg, project, allow, narrow):
             raise SystemExit(f"image_consumers: {key} is declared twice; merge the entries")
         seen.add(key)
         repos = entry.get("repositories")
+        revoke = entry.get("revoke", False)
+        if revoke not in (True, False):
+            raise SystemExit(f"image_consumers: {key}: `revoke` must be true or false")
+        if revoke:
+            if repos:
+                raise SystemExit(f"image_consumers: {key} is `revoke: true` and still lists "
+                                 f"repositories — a tombstone wants none; drop them")
+            pid, _ccfg = _consumer_config(key)
+            c("skip", f"  image_consumers: {key} ({pid}) revoke: true — nothing bound; "
+                      f"--prune foreign_members withdraws its identities' repository grants")
+            continue
         if not isinstance(repos, list) or not repos:
             raise SystemExit(f"image_consumers: {key}: `repositories` must be a non-empty list "
                              f"of '<location>/<repo>'")
         pid, ccfg = _consumer_config(key)
         if pid == project:
             raise SystemExit(f"image_consumers: {key} is this project itself ({project})")
-        readers = _image_readers(ccfg, pid)
+        readers = _image_readers(ccfg, pid, key)
         c("ok", f"  image_consumers: {key} ({pid}) — derived {len(readers)} reader(s) for "
                 f"{', '.join(repos)}")
         for member, why in readers.items():
@@ -1434,16 +1464,18 @@ def ensure_foreign_members(cfg, project):
 # could not read some policy) or an empty read is CANNOT-VERIFY and fails the run like a denial.
 # CANNOT_ACCESS is retried on _READBACK_WAITS (seconds): a grant made seconds ago may not have
 # propagated. `--quiet`: gcloud would otherwise PROMPT to enable the API and hang the run.
-# Billed to the provisioner's own project, where policytroubleshooter.googleapis.com is enabled.
+# No `--billing-project`: that sends a quota-project header, which needs
+# serviceusage.services.use, and the provisioner holds no serviceusage access. Without it the call
+# bills the caller's own project (a service account's home project), like the pubsub/kms/run reads;
+# policytroubleshooter.googleapis.com must be enabled there (an anchor step).
 _READBACK_PERMISSION = "artifactregistry.repositories.downloadArtifacts"
 _READBACK_WAITS = (15, 30, 60)
 
 
-def _troubleshoot(ref, email, billing):
+def _troubleshoot(ref, email):
     raw = gout(["policy-intelligence", "troubleshoot-policy", "iam",
                 f"//artifactregistry.googleapis.com/{ref}", f"--principal-email={email}",
-                f"--permission={_READBACK_PERMISSION}", f"--billing-project={billing}",
-                "--format=json", "--quiet"])
+                f"--permission={_READBACK_PERMISSION}", "--format=json", "--quiet"])
     try:
         return (json.loads(raw) or {}).get("overallAccessState") if raw.strip() else None
     except ValueError:
@@ -1456,7 +1488,6 @@ def _readback_derived(cfg, project, derived):
     if core.DRY:
         c("skip", "read-back of derived readers skipped in dry-run (nothing was bound)")
         return
-    billing = provisioner_identity(cfg, project)[0].split("@", 1)[1].split(".", 1)[0]
     by_repo = {}
     for member, (_why, resources) in derived.items():
         for _kind, name, ref, _roles in resources:
@@ -1466,12 +1497,12 @@ def _readback_derived(cfg, project, derived):
         ok = 0
         for member in members:
             email = member.split(":", 1)[1]
-            state = _troubleshoot(ref, email, billing)
+            state = _troubleshoot(ref, email)
             for wait in _READBACK_WAITS:
                 if state != "CANNOT_ACCESS":
                     break
                 time.sleep(wait)
-                state = _troubleshoot(ref, email, billing)
+                state = _troubleshoot(ref, email)
             if state == "CAN_ACCESS":
                 ok += 1
             elif state == "CANNOT_ACCESS":
@@ -1623,7 +1654,7 @@ def _prune_foreign_repositories(declared, repos, project, owned=lambda _m: False
     wanted = {member: {(name, role) for k, name, _ref, rr in res
                        if k == "artifact_repositories" for role in rr}
               for member, _r, _v, res in declared}
-    narrow = foreign_grantable_roles() if owned else set()
+    narrow = foreign_grantable_roles()
     extra = False
     for name, ref in sorted(repos.items()):
         for role, member, cond in _resource_bindings("artifact_repositories", ref, project):
@@ -1652,23 +1683,30 @@ def prune_foreign_members(cfg, project):
     Not covered: once the member SA is DELETED, IAM rewrites it as `deleted:serviceAccount:…`,
     which no declared member matches; that residue is a human's to remove."""
     print("prune foreign_members:")
-    declared = _declared_foreign_members(cfg, project)
-    if not declared:
+    derived = {}
+    declared = _declared_foreign_members(cfg, project, derived)
+    consumers = bool(cfg.get("image_consumers"))   # a consumer tombstone derives no member
+    if not declared and not consumers:
         c("skip", "no foreign members declared")
         return
     # The repository scan runs only when some entry has (or may have had) a repository grant: one
-    # carrying resource_roles, or a tombstone. A roles-only config needs neither the AR API nor
-    # jgdGarIamAdmin. Read BEFORE any write, so a short list fails closed with nothing changed.
-    scan = any(res or revoke for _m, _r, revoke, res in declared)
+    # carrying resource_roles, a tombstone, or image_consumers. A roles-only config needs neither
+    # the AR API nor jgdGarIamAdmin. Read BEFORE any write: a short list fails closed, unchanged.
+    scan = consumers or any(res or revoke for _m, _r, revoke, res in declared)
     repos = _checked_repository_list(declared, project) if scan else None
     if not scan:
         c("skip", "no repository grants declared and no tombstone — repository scan skipped")
     allow, extra = grantable_roles(strict=True), False
+    narrow = foreign_grantable_roles()
     for member, roles, _revoke, _resources in declared:
         for role, conds in sorted(_project_member_bindings(project, member).items()):
             if any(x is not None for x in conds):
                 c("skip", f"{member}: conditional binding {role} not engine-owned, kept")
             if None not in conds or role in roles:
+                continue
+            if member in derived and role not in narrow:
+                c("skip", f"{member}: {role} — derived for the image read only; not this "
+                          f"block's to remove, kept")
                 continue
             extra = True
             if role in allow:

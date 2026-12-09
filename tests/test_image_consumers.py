@@ -15,8 +15,9 @@ The engine reads `<config-root>/projects/stage/config.yaml` and derives, per rep
     re-reads the image);
   - every consumer SA whose `act_as` names a `<d>-run` SA (it deploys AS the runtime SA).
 Derived members count as DECLARED foreign members: ensure binds them, and `--prune
-foreign_members` removes the binding of a member that is no longer derived only if it is still
-declared — so a dropped deployer is withdrawn by a tombstone, the existing rule.
+foreign_members` keeps them. On this project's repositories prune also withdraws a consumer
+identity that is no longer derived (no tombstone needed); a whole consumer is withdrawn with
+`{project, revoke: true}`.
 Run: python3 tests/test_image_consumers.py   (or: python3 -m pytest tests/ -q)
 """
 import json
@@ -30,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 import core  # noqa: E402,F401
 from providers import gcp as P  # noqa: E402
 from test_foreign_members import (  # noqa: E402
-    BACKEND, FRONTEND, READER, _ar_reads, _muts, _repo_path, _with_allow)
+    ALLOW, BACKEND, FRONTEND, READER, _ar_reads, _muts, _repo_path, _with_allow)
 from test_repo_links import _run_mode  # noqa: E402
 
 STAGE_NUM = "222"
@@ -95,7 +96,8 @@ def _reads_with_stage(base, access=None, seen=None):
     return reads
 
 
-def _run(kind, cfg, repos, stage=None, dry=False, project_bindings=(), access=None, seen=None):
+def _run(kind, cfg, repos, stage=None, dry=False, project_bindings=(), access=None, seen=None,
+         allow_extra=""):
     """Run the foreign_members handler/pruner with `stage` written as the consumer's config."""
     stage = _stage_cfg() if stage is None else stage
     P._READBACK_WAITS = (0, 0)
@@ -109,7 +111,7 @@ def _run(kind, cfg, repos, stage=None, dry=False, project_bindings=(), access=No
         reg = P.HANDLERS if kind == "ensure" else P.PRUNERS
         return _run_mode(reg["foreign_members"], cfg,
                          _reads_with_stage(_ar_reads(repos, project_bindings), access, seen), dry)
-    return _with_allow(go)
+    return _with_allow(go, body=ALLOW + allow_extra)
 
 
 def _bound(rec):
@@ -290,6 +292,50 @@ def test_prune_keeps_a_conditional_grant_of_a_consumer_identity():
     assert "conditional" in out, out
 
 
+def test_prune_never_touches_a_derived_members_unrelated_project_role():
+    """A derived member is declared only for the image read; a project role it holds for some
+    other reason (here storage.objectViewer, grantable) is not this block's to remove."""
+    viewer = "roles/storage.objectViewer"
+    rec, out, msg = _run("prune", _prod_cfg(), {BACKEND: [(READER, STAGE_AGENT)]},
+                         project_bindings=[(viewer, [STAGE_AGENT], None)],
+                         allow_extra=viewer + "\n")
+    assert msg is None, (msg, out)
+    assert not _muts(rec, "remove-iam-policy-binding"), rec.calls
+    assert not core.STRAY, core.STRAY
+
+
+def test_consumer_tombstone_binds_nothing_and_prune_withdraws_every_consumer_grant():
+    cfg = _prod_cfg(repos=(), extra_entry={"revoke": True})
+    del cfg["image_consumers"][0]["repositories"]
+    rec, out, msg = _run("ensure", cfg, {BACKEND: []})
+    assert msg is None and rec.calls == [], (msg, rec.calls)
+    other = "serviceAccount:someone@elsewhere.iam.gserviceaccount.com"
+    live = {BACKEND: [(READER, WEB_DEP), (READER, STAGE_AGENT), (READER, other)],
+            FRONTEND: [(READER, RELEASER)]}
+    rec, out, msg = _run("prune", cfg, live)
+    assert msg is None, (msg, out)
+    gone = sorted(a.split("=", 1)[1] for c in _muts(rec, "remove-iam-policy-binding")
+                  for a in c if a.startswith("--member="))
+    assert gone == sorted([WEB_DEP, STAGE_AGENT, RELEASER]), rec.calls
+
+
+def test_consumer_tombstone_refuses_repositories():
+    _refused(_prod_cfg(extra_entry={"revoke": True}), "revoke", "repositories")
+
+
+def test_a_consumer_with_targets_and_no_kind_is_a_gcp_target():
+    stage = {"targets": [{"project": {"gcp_id": "stage-proj"},
+                          "service_accounts": _stage_cfg()["service_accounts"]}]}
+    rec, out, msg = _run("ensure", _prod_cfg(), {BACKEND: []}, stage=stage)
+    assert msg is None, (msg, out)
+    assert WEB_DEP in _bound(rec), rec.calls
+
+
+def test_a_malformed_consumer_sa_error_names_image_consumers():
+    stage = _stage_cfg(service_accounts=[{"name": "web-run", "deployed_by": ["someone-else"]}])
+    _refused(_prod_cfg(), "image_consumers: stage", "deployed_by", stage=stage)
+
+
 # ── read-back (owner Q3): effective access, per derived principal, after an apply ──────────────
 
 def _email(member):
@@ -337,13 +383,13 @@ def test_readback_does_not_run_in_dry_run():
     assert "read-back" in out and "skipped" in out, out
 
 
-def test_readback_bills_the_provisioners_project():
+def test_readback_sends_no_quota_project_header():
+    """--billing-project needs serviceusage.services.use, which the provisioner does not hold;
+    the call bills the caller's home project instead, like the other host-billed reads."""
     seen = []
-    cfg = _prod_cfg()
-    cfg["provisioner"] = {"service_account": "fleet@admin-proj.iam.gserviceaccount.com"}
-    _rec, out, msg = _run("ensure", cfg, {BACKEND: []}, seen=seen)
+    _rec, out, msg = _run("ensure", _prod_cfg(), {BACKEND: []}, seen=seen)
     assert msg is None, (msg, out)
-    assert seen and all("--billing-project=admin-proj" in c for c in seen), seen
+    assert seen and not any(a.startswith("--billing-project") for c in seen for a in c), seen
 
 
 if __name__ == "__main__":
