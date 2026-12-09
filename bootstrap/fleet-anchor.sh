@@ -242,20 +242,23 @@ ensure_custom_role(){ # scope-flag role_id   (scope-flag: --project=<id> | --org
   fi
 }
 
+# Never `gcloud ... | grep -q` under pipefail: -q exits at the first match and closes the pipe, and
+# if gcloud is still writing it dies of SIGPIPE (141), so pipefail reads a MATCH as "absent"
+# (DECISIONS 2026-12-09). `grep -x ... >/dev/null` reads to EOF; tests/test_anchor.py pins it.
 project_has_role(){ # proj role member
   g projects get-iam-policy "$1" --flatten='bindings[].members' \
     --filter="bindings.role=$2 AND bindings.members=$3" \
-    --format='value(bindings.role)' 2>/dev/null | grep -qx "$2"
+    --format='value(bindings.role)' 2>/dev/null | grep -x "$2" >/dev/null
 }
 folder_has_role(){ # folder role member
   g resource-manager folders get-iam-policy "$1" --flatten='bindings[].members' \
     --filter="bindings.role=$2 AND bindings.members=$3" \
-    --format='value(bindings.role)' 2>/dev/null | grep -qx "$2"
+    --format='value(bindings.role)' 2>/dev/null | grep -x "$2" >/dev/null
 }
 org_has_role(){ # org role member
   g organizations get-iam-policy "$1" --flatten='bindings[].members' \
     --filter="bindings.role=$2 AND bindings.members=$3" \
-    --format='value(bindings.role)' 2>/dev/null | grep -qx "$2"
+    --format='value(bindings.role)' 2>/dev/null | grep -x "$2" >/dev/null
 }
 
 ensure_apis(){ # proj
@@ -354,7 +357,7 @@ ensure_host(){
   local member="principalSet://iam.googleapis.com/projects/${num}/locations/global/workloadIdentityPools/${POOL_ID}/attribute.repository/${PROVISIONER_REPO}"
   if g iam service-accounts get-iam-policy "$FLEET_SA" --project="$HOST_PROJECT" --flatten='bindings[].members' \
        --filter="bindings.role=roles/iam.workloadIdentityUser AND bindings.members=$member" \
-       --format='value(bindings.role)' 2>/dev/null | grep -q .; then
+       --format='value(bindings.role)' 2>/dev/null | grep . >/dev/null; then
     ok "wif impersonation binding"
   else
     do_or_dry g iam service-accounts add-iam-policy-binding "$FLEET_SA" --project="$HOST_PROJECT" \

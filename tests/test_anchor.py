@@ -7,6 +7,7 @@ so both anchors take their create/grant branches. In dry-run those branches must
 Run: python3 -m pytest tests/ -q   (or: python3 tests/test_anchor.py)
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,13 @@ case "$args" in
   *"config get-value account"*)  echo tester@example.com; exit 0 ;;
   *"projects describe"*)         case "$args" in *projectNumber*) echo 123456789 ;; esac; exit 0 ;;
   *describe*)                    exit 1 ;;
-  *"organizations get-iam-policy"*) [ -n "${STUB_ORG_ROLES:-}" ] && printf '%s\n' $STUB_ORG_ROLES; exit 0 ;;
+  *"organizations get-iam-policy"*)
+    # STUB_SLOW_READ=1: write the first line, pause, then the rest, like a real gcloud that writes in
+    # chunks. A reader that stops at its first match (`grep -q`) closes the pipe in the pause.
+    if [ -n "${STUB_SLOW_READ:-}" ] && [ -n "${STUB_ORG_ROLES:-}" ]; then
+      set -- $STUB_ORG_ROLES; printf '%s\n' "$1"; shift; sleep 0.3; printf '%s\n' "$@"; exit 0
+    fi
+    [ -n "${STUB_ORG_ROLES:-}" ] && printf '%s\n' $STUB_ORG_ROLES; exit 0 ;;
   *"get-iam-policy"*|*"services list"*) exit 0 ;;
   *)                             echo "MUTATION: $args" >> "$STUB_LOG"; exit 0 ;;
 esac
@@ -286,6 +293,30 @@ def test_fleet_sa_admin_is_bound_at_the_org_then_the_old_binding_is_removed():
             and "--role=roles/iam.serviceAccountAdmin" in ln]
     assert len(adds) == 1 and len(rems) == 1, would
     assert adds[0] < rems[0], "the old binding must be removed only AFTER the new one is added"
+
+
+def test_a_bound_org_role_reads_as_bound_when_the_policy_arrives_in_chunks():
+    """Flake RCA 2026-12-09: `gcloud ... | grep -qx` under `set -o pipefail` read a bound role as
+    unbound whenever grep matched and closed the pipe before gcloud finished writing (SIGPIPE, 141).
+    The slow stub forces that timing on every run; the result must match the fast stub's."""
+    env = dict(FLEET_ORG_ENV, STUB_ORG_ROLES="roles/iam.serviceAccountAdmin roles/viewer", STUB_SLOW_READ="1")
+    out, _ = run_anchor("fleet-anchor.sh", env)
+    rems = [ln for ln in _would_lines(out) if "organizations remove-iam-policy-binding" in ln
+            and "--role=roles/iam.serviceAccountAdmin" in ln]
+    assert len(rems) == 1, "the legacy org binding read as absent:\n" + out[-1500:]
+
+
+def test_no_gcloud_read_is_piped_into_grep_q():
+    """The static half of the flake fix: the shape `2>/dev/null | grep -q...` is banned in
+    bootstrap/*.sh (use `grep ... >/dev/null`, which reads to EOF)."""
+    bad = []
+    for name in sorted(os.listdir(os.path.join(ROOT, "bootstrap"))):
+        if not name.endswith(".sh"):
+            continue
+        for n, line in enumerate(open(os.path.join(ROOT, "bootstrap", name)), 1):
+            if re.search(r"2>/dev/null\s*\|\s*grep\s+-[a-zA-Z]*q", line):
+                bad.append(f"{name}:{n}: {line.strip()}")
+    assert not bad, "gcloud piped into grep -q (use `grep ... >/dev/null`):\n" + "\n".join(bad)
 
 
 def test_no_removal_is_announced_when_the_old_binding_is_already_gone():
