@@ -30,6 +30,8 @@ import subprocess
 import sys
 import time
 
+import yaml
+
 import core
 from core import c
 
@@ -1235,15 +1237,19 @@ def _foreign_resources(member, block, project, allow, narrow):
     return out
 
 
-def _declared_foreign_members(cfg, project):
+def _declared_foreign_members(cfg, project, derived_out=None):
     """[(member, [qualified roles], revoke, [(kind, name, ref, [qualified roles])]), ...] in
     declaration order; exits loud on a bad entry. A `revoke: true` tombstone wants no roles and
-    no resource_roles."""
+    no resource_roles. Members derived from `image_consumers` come last; `derived_out` (a dict),
+    if given, receives them as {member: (why, resources)}."""
     entries = cfg.get("foreign_members") or []
-    if not entries:
+    if not entries and not cfg.get("image_consumers"):
         return []
     allow, narrow = grantable_roles(strict=True), foreign_grantable_roles()
     out, seen = [], set()
+    derived = _derived_foreign_members(cfg, project, allow, narrow)
+    if derived_out is not None:
+        derived_out.update(derived)
     for entry in entries:
         entry = entry or {}
         member = entry.get("member") or ""
@@ -1265,6 +1271,10 @@ def _declared_foreign_members(cfg, project):
                              f"project's identities only.")
         if member in seen:
             raise SystemExit(f"foreign_members: {member} is declared twice; merge the entries")
+        if member in derived:
+            raise SystemExit(
+                f"foreign_members: {member} is also derived from image_consumers "
+                f"({derived[member][0]}). One source per grant: drop the hand-written entry.")
         seen.add(member)
         if not str(entry.get("reason") or "").strip():
             raise SystemExit(f"foreign_members: {member} needs a non-empty `reason` — the grant "
@@ -1289,6 +1299,113 @@ def _declared_foreign_members(cfg, project):
         for q in set(qualified).union(*(set(r[3]) for r in resources)):
             require_role_exists(q)          # every role checked before the first write
         out.append((member, qualified, False, resources))
+    for member, (_why, resources) in derived.items():
+        for q in {r for res in resources for r in res[3]}:
+            require_role_exists(q)
+        out.append((member, [], False, resources))
+    return out
+
+
+# ── image_consumers: registry readers DERIVED from the consumers' configs ────────
+# Owner rulings 2026-12-09 (Q1-Q4; DECISIONS "image_consumers"). A hand-copied reader list missed
+# the stage deployers, and a stage roll 403'd on downloadArtifacts. So a prod config names only
+# WHO runs its images and from WHICH repositories:
+#
+#   image_consumers:                               # TOP-LEVEL
+#     - project: shop-staging                   # a folder under <config-root>/projects/
+#       repositories: [asia-southeast1/backend]
+#
+# and the engine reads that sibling config and derives, per repository, artifactregistry.reader for
+#   - the consumer's Cloud Run service agent, service-<number>@serverless-robot-prod (number read
+#     live): Cloud Run pulls the image;
+#   - every `deployed_by` deployer of a live `<d>-run` SA: it can roll a revision, and a roll
+#     (`run services update`) re-reads the image;
+#   - every live SA whose `act_as` names a live `<d>-run` SA: it deploys AS the runtime SA.
+# The result is a set of ordinary foreign members (repository grants only, no project roles), so
+# ensure binds them and `--prune foreign_members` treats them as declared. A member derived here
+# may not also be hand-declared: one source per grant. Q4: `deployed_by`/`act_as` in our own
+# configs are the only source of deploy identities.
+_IMAGE_CONSUMER_KEYS = {"project", "repositories"}
+_IMAGE_READER = "artifactregistry.reader"
+
+
+def _consumer_config(key):
+    path = os.path.join(core.config_root(), "projects", key, "config.yaml")
+    if not os.path.exists(path):
+        raise SystemExit(f"image_consumers: {key}: no config at {path} — a consumer is a folder "
+                         f"under <config-root>/projects/ (set --config-root)")
+    with open(path) as fh:
+        ccfg = yaml.safe_load(fh) or {}
+    gcp = ccfg if "targets" not in ccfg else next(
+        (t for t in ccfg["targets"] or [] if t.get("kind") == "gcp"), {})
+    pid = ((gcp.get("project") or {}).get("gcp_id") or "")
+    if not pid:
+        raise SystemExit(f"image_consumers: {key}: {path} has no project.gcp_id")
+    return pid, gcp
+
+
+def _image_readers(ccfg, pid):
+    """{member: why} — the deploy identities of a consumer config (the rule above)."""
+    live = [sa for sa in ccfg.get("service_accounts") or [] if not _retired(sa)]
+    runs = {sa["name"] for sa in live if str(sa.get("name") or "").endswith("-run")}
+    out = {f"serviceAccount:service-{_project_number(pid)}@serverless-robot-prod.iam."
+           f"gserviceaccount.com": "Cloud Run service agent"}
+    for sa in live:
+        if sa.get("name") in runs:
+            for d in _deployed_by(sa):
+                out.setdefault(f"serviceAccount:{d}@{pid}.iam.gserviceaccount.com",
+                               f"deployed_by of {sa['name']}")
+        targets = sorted(runs & set(sa.get("act_as") or []))
+        if targets:
+            out.setdefault(f"serviceAccount:{sa['name']}@{pid}.iam.gserviceaccount.com",
+                           f"act_as {', '.join(targets)}")
+    return out
+
+
+def _derived_foreign_members(cfg, project, allow, narrow):
+    """{member: (why, [(kind, name, ref, [qualified roles])])} from `image_consumers`, in a
+    stable order; exits loud on a bad entry or an unreadable consumer config."""
+    entries = cfg.get("image_consumers") or []
+    if not isinstance(entries, list):
+        raise SystemExit(f"image_consumers must be a list, got {entries!r}")
+    out, seen = {}, set()
+    for entry in entries:
+        entry = entry or {}
+        key = entry.get("project") or ""
+        unknown = sorted(set(entry) - _IMAGE_CONSUMER_KEYS)
+        if unknown:
+            raise SystemExit(f"image_consumers: {key or '<no project>'} has unknown key(s) "
+                             f"{unknown}; allowed: {sorted(_IMAGE_CONSUMER_KEYS)}. The role is "
+                             f"fixed ({_IMAGE_READER}) and the readers are derived.")
+        if not key:
+            raise SystemExit("image_consumers: an entry needs `project: <config folder>`")
+        if key in seen:
+            raise SystemExit(f"image_consumers: {key} is declared twice; merge the entries")
+        seen.add(key)
+        repos = entry.get("repositories")
+        if not isinstance(repos, list) or not repos:
+            raise SystemExit(f"image_consumers: {key}: `repositories` must be a non-empty list "
+                             f"of '<location>/<repo>'")
+        pid, ccfg = _consumer_config(key)
+        if pid == project:
+            raise SystemExit(f"image_consumers: {key} is this project itself ({project})")
+        readers = _image_readers(ccfg, pid)
+        c("ok", f"  image_consumers: {key} ({pid}) — derived {len(readers)} reader(s) for "
+                f"{', '.join(repos)}")
+        for member, why in readers.items():
+            c("ok", f"    {member}  ← {why}")
+            resources = _foreign_resources(
+                member, {"artifact_repositories": {r: [_IMAGE_READER] for r in repos}},
+                project, allow, narrow)
+            own = _own_identity(member, cfg, project)
+            if own:
+                raise SystemExit(f"image_consumers: {key}: derived {member} is {own}")
+            if member in out:                    # two consumers share an identity: union repos
+                prev = out[member][1]
+                names = {r[1] for r in prev}
+                prev.extend(r for r in resources if r[1] not in names)
+            else:
+                out[member] = (f"image_consumers: {key}, {why}", resources)
     return out
 
 
@@ -1305,7 +1422,71 @@ def _project_member_bindings(project, member):
 
 def ensure_foreign_members(cfg, project):
     print("foreign_members:")
-    declared = _declared_foreign_members(cfg, project)
+    derived = {}
+    declared = _declared_foreign_members(cfg, project, derived)
+    _ensure_foreign_bindings(declared, project)
+    _readback_derived(cfg, project, derived)
+
+
+# Owner ruling 2026-12-09 (Q3): after an apply, prove each DERIVED reader's EFFECTIVE access with
+# Policy Troubleshooter — what IAM evaluates, not what config says. N must equal the derived count
+# (a positive control: a short list cannot pass). Only CAN_ACCESS counts; UNKNOWN_* (the caller
+# could not read some policy) or an empty read is CANNOT-VERIFY and fails the run like a denial.
+# CANNOT_ACCESS is retried on _READBACK_WAITS (seconds): a grant made seconds ago may not have
+# propagated. `--quiet`: gcloud would otherwise PROMPT to enable the API and hang the run.
+# Billed to the provisioner's own project, where policytroubleshooter.googleapis.com is enabled.
+_READBACK_PERMISSION = "artifactregistry.repositories.downloadArtifacts"
+_READBACK_WAITS = (15, 30, 60)
+
+
+def _troubleshoot(ref, email, billing):
+    raw = gout(["policy-intelligence", "troubleshoot-policy", "iam",
+                f"//artifactregistry.googleapis.com/{ref}", f"--principal-email={email}",
+                f"--permission={_READBACK_PERMISSION}", f"--billing-project={billing}",
+                "--format=json", "--quiet"])
+    try:
+        return (json.loads(raw) or {}).get("overallAccessState") if raw.strip() else None
+    except ValueError:
+        return None
+
+
+def _readback_derived(cfg, project, derived):
+    if not derived:
+        return
+    if core.DRY:
+        c("skip", "read-back of derived readers skipped in dry-run (nothing was bound)")
+        return
+    billing = provisioner_identity(cfg, project)[0].split("@", 1)[1].split(".", 1)[0]
+    by_repo = {}
+    for member, (_why, resources) in derived.items():
+        for _kind, name, ref, _roles in resources:
+            by_repo.setdefault((name, ref), []).append(member)
+    failures = []
+    for (name, ref), members in sorted(by_repo.items()):
+        ok = 0
+        for member in members:
+            email = member.split(":", 1)[1]
+            state = _troubleshoot(ref, email, billing)
+            for wait in _READBACK_WAITS:
+                if state != "CANNOT_ACCESS":
+                    break
+                time.sleep(wait)
+                state = _troubleshoot(ref, email, billing)
+            if state == "CAN_ACCESS":
+                ok += 1
+            elif state == "CANNOT_ACCESS":
+                failures.append(f"{email} cannot read {name}")
+            else:
+                failures.append(f"CANNOT-VERIFY {email} on {name} (troubleshooter: {state or 'no answer'})")
+        c("ok" if ok == len(members) else "err",
+          f"read-back {name}: {ok} of {len(members)} principals can read")
+        if ok != len(members):
+            failures.insert(0, f"{name}: {ok} of {len(members)} principals can read")
+    if failures:
+        raise SystemExit("foreign_members read-back failed: " + "; ".join(failures))
+
+
+def _ensure_foreign_bindings(declared, project):
     if not declared:
         c("skip", "no foreign members declared")
         return
@@ -1416,17 +1597,40 @@ def _checked_repository_list(declared, project):
     return repos
 
 
-def _prune_foreign_repositories(declared, repos, project):
+def _consumer_owned(cfg):
+    """A predicate: is `member` an identity of an `image_consumers` project (one of its SAs, or
+    its Cloud Run service agent)? On this project's repositories those identities are owned by
+    the derivation, so prune withdraws one the derivation no longer produces — without this, a
+    deployer dropped from the consumer config would keep its grant (it is no longer declared)."""
+    owned = set()
+    for entry in cfg.get("image_consumers") or []:
+        pid, _ccfg = _consumer_config((entry or {}).get("project") or "")
+        owned.add(f"@{pid}.iam.gserviceaccount.com")
+        owned.add(f"service-{_project_number(pid)}@serverless-robot-prod.iam.gserviceaccount.com")
+
+    def is_owned(member):
+        if not member.startswith("serviceAccount:"):
+            return False
+        email = member.split(":", 1)[1]
+        return email in owned or any(o.startswith("@") and email.endswith(o) for o in owned)
+    return is_owned
+
+
+def _prune_foreign_repositories(declared, repos, project, owned=lambda _m: False):
     """Q3 (owner 2026-12-08): on every repository, remove a declared member's binding config no
-    longer lists. Returns True if anything was extra."""
+    longer lists — and (image_consumers) a consumer identity's foreign-grantable binding that is
+    no longer derived nor declared. Returns True if anything was extra."""
     wanted = {member: {(name, role) for k, name, _ref, rr in res
                        if k == "artifact_repositories" for role in rr}
               for member, _r, _v, res in declared}
+    narrow = foreign_grantable_roles() if owned else set()
     extra = False
     for name, ref in sorted(repos.items()):
         for role, member, cond in _resource_bindings("artifact_repositories", ref, project):
-            if member not in wanted or (name, role) in wanted[member]:
-                continue                       # undeclared member, or still declared → keep
+            if member not in wanted and not (owned(member) and role in narrow):
+                continue                       # undeclared, not a consumer's → never touched
+            if (name, role) in wanted.get(member, ()):
+                continue                       # still declared → keep
             if cond is not None:
                 c("skip", f"{member}: conditional binding {role} on repository {name} not "
                           f"engine-owned, kept")
@@ -1475,7 +1679,8 @@ def prune_foreign_members(cfg, project):
                 c("err", f"{member}: stray {role} (provisioner cannot remove — IP3)")
                 core.STRAY.append(f"{member}: {role}")
     if scan:
-        extra = _prune_foreign_repositories(declared, repos, project) or extra
+        extra = _prune_foreign_repositories(declared, repos, project,
+                                            _consumer_owned(cfg)) or extra
     if not extra:
         c("ok", "no extra foreign-member roles")
 

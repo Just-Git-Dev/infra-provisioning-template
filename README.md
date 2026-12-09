@@ -324,6 +324,53 @@ touches only declared members. Replace `roles` and `resource_roles` with `revoke
 and its bindings on every repository. Then drop the entry. A member SA that was already deleted
 shows up as `deleted:serviceAccount:…`; no entry matches that form, so a human removes it.
 
+### `image_consumers` — registry readers derived from the consumer's config
+
+A prod project whose images another project runs (a staging project that deploys prod's exact
+digests) does not list that project's readers by hand. A hand-copied list once missed the stage
+deployers, and a stage roll failed with PERMISSION_DENIED on `downloadArtifacts`. Instead, the prod
+config names only who consumes its images and from which repositories:
+
+```yaml
+image_consumers:                                 # TOP-LEVEL, in the config of the PROD project
+  - project: shop-staging                     # a folder under <config-root>/projects/
+    repositories: [asia-southeast1/backend]      # <location>/<repo>, at least one
+```
+
+The engine reads `<config-root>/projects/shop-staging/config.yaml` and grants
+`artifactregistry.reader` on each listed repository to:
+
+- the consumer's **Cloud Run service agent**, `service-<number>@serverless-robot-prod…` (the number
+  is read live), because Cloud Run pulls the image;
+- every **`deployed_by` deployer** of a live `<d>-run` SA, because a deployer can roll a revision,
+  and a roll (`run services update`) reads the image again;
+- every live SA whose **`act_as`** names a live `<d>-run` SA, because it deploys AS that runtime SA.
+
+An SA that deploys no runtime SA (a cleaner, a reader) gets nothing. A `retire: true` SA gets
+nothing. The role is fixed, and the grant is only on the listed repositories, never the project.
+The dry-run prints each derived member and the rule that produced it.
+
+Derived members are ordinary foreign members, so the `foreign_members` rules apply:
+the foreign-grantable role list, the own-identity refusal, and the repository-exists check.
+A member that is derived may **not** also be hand-written under `foreign_members`. Each grant has
+one source, and the run fails if there are two.
+A consumer config that is missing, or that has no `project.gcp_id`, fails the run.
+
+**Prune.** `--prune foreign_members` keeps every derived grant. On this project's repositories, it
+also removes a foreign-grantable binding held by any identity of a consumer project (its SAs, its
+Cloud Run agent) that is neither derived nor hand-declared. A deployer dropped from the consumer
+config therefore loses read on the next prune, with no tombstone needed. Conditional bindings are
+kept.
+
+**Read-back.** After an apply, the engine asks Policy Troubleshooter for each derived member's
+effective `artifactregistry.repositories.downloadArtifacts` on each repository. It prints
+`read-back <repo>: N of N principals can read`, where N is the derived count. Only `CAN_ACCESS`
+counts. A denial, after retries for propagation, fails the run. So does an `UNKNOWN_*` answer or
+no answer, reported as CANNOT-VERIFY. The call is billed to the provisioner's own project, which
+must have `policytroubleshooter.googleapis.com` enabled. The provisioner must also be able to read
+every policy on the path (the repository, the project, its folders and organization, and deny
+policies), or the answer is `UNKNOWN_INFO`. Dry-runs skip the read-back.
+
 ### `retire: true` — mark a service account for deletion
 
 ```yaml

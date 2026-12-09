@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-40 entries. Newest first.
+41 entries. Newest first.
 
+- [2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back](#2026-12-09--registry-readers-are-derived-from-the-consumers-config-image_consumers-with-a-policy-troubleshooter-read-back)
 - [2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)](#2026-12-09--prune-foreign_members-lists-repositories-as-jsonname-valuename-prints-the-short-name-rca)
 - [2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)](#2026-12-09--anchor-scripts-gcloud--grep--q-under-pipefail-read-a-bound-role-as-absent-sigpipe-race)
 - [2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository](#2026-12-08--a-foreign-member-may-be-granted-on-named-artifact-registry-repositories-resource_roles-prune-scans-every-repository)
@@ -47,6 +48,22 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back
+
+**What.** A new top-level config block, `image_consumers: [{project, repositories}]`, in the config of a project whose images another project runs. The engine reads the consumer's sibling config (`<config-root>/projects/<key>/config.yaml`) and DERIVES repo-scoped `artifactregistry.reader` grants for: the consumer's Cloud Run service agent; every `deployed_by` deployer of a live `<d>-run` SA; every live SA whose `act_as` names a live `<d>-run` SA. These are ordinary foreign members (`engine/providers/gcp.py`, `_derived_foreign_members`). The run fails if a derived member is also hand-written under `foreign_members`. Prune also withdraws a consumer identity's binding on this project's repositories once it is no longer derived nor declared. After an apply, a Policy Troubleshooter read-back checks each derived member's effective `downloadArtifacts` and prints `N of N principals can read`. Tests: `tests/test_image_consumers.py` (26).
+
+**Why (owner, 2026-12-09: "no just-in-time fixes … templatised so that it's deterministic for every run").** A consumer's stage roll failed with PERMISSION_DENIED on `downloadArtifacts`. The deployer that rolls the stage service had never been granted read on the prod repository. The prod config's reader list was copied by hand from the two entries that already existed. Nobody derived it from who actually deploys. The need was written down in the consumer's own config (`deployed_by`), but nothing turned it into a grant. Deriving the readers from that one source makes the reader set a function of the staging config, so it cannot drift.
+
+**Owner rulings (2026-12-09).** Q1: derive from the staging config (agent + `deployed_by` + `act_as` holders of runtime SAs); prod names only its consumers. Q2: no interim hand entries. Q3: the read-back uses Policy Troubleshooter. N must equal the derived count, and only `CAN_ACCESS` passes. Q4: our `deployed_by`/`act_as` declarations are the only source of deploy identities, with no consumer-published manifest for now.
+
+**Design choices.**
+- *Fail on a derived + hand-written duplicate*, rather than merging. Two sources for one grant is the drift this replaces.
+- *Prune owns consumer identities on this project's repositories.* Without that, a deployer dropped from the consumer config would no longer be declared, and prune never touches undeclared members, so its grant would be orphaned. Ownership is limited to identities in the consumer project's domain and its Cloud Run agent, to roles on the foreign-grantable list, and to unconditional bindings. A hand-declared consumer identity is kept.
+- *Read-back fails closed.* `UNKNOWN_*` or an empty answer is CANNOT-VERIFY, never a pass. `--quiet`, because without it gcloud asks interactively whether to enable the API and hangs the run (seen live 2026-12-09). The call is billed to the provisioner's own project.
+- *Rollout prerequisite (anchor, owner-run).* `policytroubleshooter.googleapis.com` is enabled on none of the admin project, the prod project or its staging project (read live 2026-12-09, with `iam.googleapis.com` as the positive control). The provisioner also needs read access to every policy on the path (including deny policies). Otherwise the troubleshooter answers `UNKNOWN_INFO`, and the apply fails at the read-back.
+
+**Alternatives rejected.** A config test that compares hand lists with deployers: it detects drift but still needs a hand fix on every change. A project-level reader for the whole staging project: too wide, and the 2026-12-08 repository-scope change narrowed exactly that grant. A manifest published by the consumer: Q4, deferred.
 
 ## 2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)
 
