@@ -320,18 +320,31 @@ def _rcfg(repos=None, member=RELEASER, roles=None, extra=None):
             "foreign_members": [entry]}
 
 
+def _gcloud_ar_list(paths, args):
+    """What real gcloud prints for `artifacts repositories list`, by --format. Live gcloud 580
+    (2026-12-09): `value(name)` prints the SHORT name (`backend`), because the
+    command's display transform shortens `name`; `json(name)` prints the API's full
+    `projects/<p>/locations/<l>/repositories/<r>`. A stub that printed full paths for
+    `value(name)` hid an engine bug that failed the first live prune dry-run."""
+    fmt = next((a for a in args if a.startswith("--format=")), None)
+    if fmt == "--format=value(name)":
+        return "\n".join(p.rsplit("/", 1)[-1] for p in paths)
+    if fmt == "--format=json(name)":
+        return json.dumps([{"name": p} for p in paths], indent=2)
+    raise AssertionError(f"stub does not model artifacts repositories list {fmt!r}")
+
+
 def _ar_reads(repos, project_bindings=(), list_out=None):
     """repos: {"<loc>/<repo>": [(role, member[, condition]), ...]} — the live repos and their
-    policies. list_out overrides what `artifacts repositories list` prints."""
+    policies. list_out (a list of full repository paths) overrides what
+    `artifacts repositories list` lists."""
     base = _reads(list(project_bindings))
     by_path = {_repo_path(n): [tuple(p) + (None,) * (3 - len(p)) for p in pairs]
                for n, pairs in repos.items()}
 
     def reads(args):
         if args[:3] == ["artifacts", "repositories", "list"]:
-            if list_out is not None:
-                return list_out
-            return "\n".join(by_path)
+            return _gcloud_ar_list(list(by_path) if list_out is None else list_out, args)
         if args[:3] == ["artifacts", "repositories", "describe"]:
             return "exists" if args[3] in by_path else ""
         if args[:3] == ["artifacts", "repositories", "get-iam-policy"]:
@@ -500,7 +513,7 @@ def test_prune_fails_closed_when_a_configured_repo_is_not_listed():
     never read as 'nothing to remove'."""
     cfg = _rcfg({BACKEND: ["artifactregistry.reader"]})
     rec, out, msg = _r_prune(cfg, {BACKEND: [(READER, RELEASER)],
-                                   FRONTEND: [(READER, RELEASER)]}, list_out="")
+                                   FRONTEND: [(READER, RELEASER)]}, list_out=[])
     assert msg is not None and BACKEND in msg, (msg, out)
     assert rec.calls == [], rec.calls
 

@@ -1380,16 +1380,24 @@ def _list_artifact_repositories(project):
     """Every AR repository in the project, ALL locations, as `<location>/<repo>` -> full ref.
     `--location=all` overrides an `artifacts/location` property (which would silently narrow the
     list to one location); gcloud then lists the project's locations first (needs
-    artifactregistry.locations.list) and each location's repositories."""
+    artifactregistry.locations.list) and each location's repositories.
+    `json(name)`, never `value(name)`: the command's display transform shortens `name` to the
+    bare repository id in `value()` output (live gcloud 580: `backend`), while `json()` keeps
+    the API's full `projects/<p>/locations/<l>/repositories/<r>`."""
     out = {}
     raw = gout_strict(["artifacts", "repositories", "list", "--project", project,
-                       "--location=all", "--format=value(name)"])
-    for line in raw.splitlines():
-        parts = line.strip().split("/")
+                       "--location=all", "--format=json(name)"])
+    try:
+        items = json.loads(raw) if raw.strip() else []
+    except ValueError:
+        raise SystemExit(f"prune foreign_members: repository list is not JSON: {raw[:200]!r}")
+    for item in items:
+        name = (item or {}).get("name", "") if isinstance(item, dict) else ""
+        parts = name.split("/")
         if len(parts) == 6 and parts[2] == "locations" and parts[4] == "repositories":
-            out[f"{parts[3]}/{parts[5]}"] = line.strip()
-        elif line.strip():
-            raise SystemExit(f"prune foreign_members: unexpected repository name {line.strip()!r}")
+            out[f"{parts[3]}/{parts[5]}"] = name
+        else:
+            raise SystemExit(f"prune foreign_members: unexpected repository name {name!r}")
     return out
 
 

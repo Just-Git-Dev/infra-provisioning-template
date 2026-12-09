@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-39 entries. Newest first.
+40 entries. Newest first.
 
+- [2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)](#2026-12-09--prune-foreign_members-lists-repositories-as-jsonname-valuename-prints-the-short-name-rca)
 - [2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)](#2026-12-09--anchor-scripts-gcloud--grep--q-under-pipefail-read-a-bound-role-as-absent-sigpipe-race)
 - [2026-12-08 — A foreign member may be granted on named Artifact Registry repositories (resource_roles); prune scans every repository](#2026-12-08--a-foreign-member-may-be-granted-on-named-artifact-registry-repositories-resource_roles-prune-scans-every-repository)
 - [2026-12-08 — A just-deleted `retire: true` SA is detected from the SA list, not its policy read (v1.15.1)](#2026-12-08--a-just-deleted-retire-true-sa-is-detected-from-the-sa-list-not-its-policy-read-v1151)
@@ -46,6 +47,19 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)
+
+**What.** `_list_artifact_repositories` (`engine/providers/gcp.py`) lists repositories with `--format=json(name)` and reads each item's `name`. It used `--format=value(name)`.
+
+**RCA.**
+- *Symptom:* the first live `--prune foreign_members` dry-run on a config that declares `artifact_repositories` exited 1 with `prune foreign_members: unexpected repository name 'backend'`, before it read any policy.
+- *Root cause:* in `value()` output, gcloud's display transform for `artifacts repositories list` shortens `name` to the bare repository id. Live gcloud 580 printed `backend`; `json(name)` on the same call prints the API's full `projects/<p>/locations/<l>/repositories/<r>`. The parser accepts only the full form, so every real list failed. It failed closed: nothing was removed.
+- *Why it wasn't caught:* the test stub for `artifacts repositories list` printed full paths no matter which `--format` was asked for, so it modelled the API, not gcloud's output. No live dry-run ran before v1.16.0 shipped.
+- *Fix:* `json(name)`, parsed as JSON. Any item without a full name still fails closed. Checked live (read-only): the fixed function returns `{'asia-southeast1/backend': 'projects/…/repositories/backend'}`.
+- *Prevention:* the stub (`_gcloud_ar_list` in `tests/test_foreign_members.py`) now prints what gcloud really prints for each format: short names for `value(name)`, full JSON for `json(name)`, and it raises on any other format. The five prune tests failed on the old engine with the live error message, and they pass on the fix.
+
+**Not affected.** The other `value(name)` calls (`_kms_live_list`, the kms ring/key describes) take the last path segment or check only for non-empty output, so either form works for them.
 
 ## 2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)
 
