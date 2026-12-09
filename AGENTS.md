@@ -57,6 +57,12 @@ which pins a **full commit SHA**, not `@v1`.
   the foreign member (never an own SA's email). `--prune foreign_members` lists EVERY AR repo in
   the project and removes a declared member's binding config no longer lists; a configured repo
   absent from that list fails the run (positive control), never "nothing to remove".
+- **`image_consumers` derives registry readers; never hand-copy them.** It reads the consumer's
+  sibling config (`<config-root>/projects/<key>/config.yaml`) and grants repo-scoped
+  `artifactregistry.reader` to its Cloud Run agent, the `deployed_by` deployers of its `<d>-run`
+  SAs, and the SAs whose `act_as` names a `<d>-run` SA. A derived member hand-written under
+  `foreign_members` fails the run. Prune withdraws a consumer identity that is no longer derived.
+  After an apply, a Policy Troubleshooter read-back must print `N of N` (UNKNOWN = CANNOT-VERIFY = fail).
 - **`prune_wif` owns `workloadIdentityUser`; the own-pool prefix is the ownership proof.** It
   removes a member only from a DECLARED SA, only if the member starts with THIS project's pool
   prefix (`principal[Set]://iam.googleapis.com/projects/<num>/locations/global/workloadIdentityPools/<pool>/`),
