@@ -41,8 +41,17 @@ hooks:
 venv: $(VENV)/.stamp
 $(VENV)/.stamp: requirements-ci.txt
 	$(PYBIN) -m venv $(VENV)
-	$(PY) -m pip install --quiet -r requirements-ci.txt
+	$(PY) -m pip install --quiet --require-hashes --only-binary :all: -r requirements-ci.txt
 	touch $@
+
+# Maintenance, NOT in CHECKS: regenerate the hash-locked requirements-ci.txt from requirements-ci.in
+# with a pinned pip-tools in its own venv (all platforms' hashes, so the laptop and CI both install).
+LOCKVENV := .venv-lock
+.PHONY: lock
+lock:
+	$(PYBIN) -m venv $(LOCKVENV)
+	$(LOCKVENV)/bin/python -m pip install --quiet -r requirements-lock.txt
+	$(LOCKVENV)/bin/pip-compile --quiet --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url --output-file requirements-ci.txt requirements-ci.in
 
 # Engine unit tests (gcloud/kubectl seams stubbed, no cloud access), the bootstrap anchors
 # (gcloud stubbed on PATH), and this gate's own tests.
@@ -65,6 +74,7 @@ tests: venv
 	$(PY) tests/test_anchor.py
 	$(PY) tests/test_ci_make_targets.py
 	$(PY) tests/test_pre_push_hook.py
+	$(PY) tests/test_hash_locked_installs.py
 
 # Fails when a local linter differs from the version CI pins: another version is not the same gate.
 tools:

@@ -1,0 +1,11 @@
+# Python deps `action.yml` installs on the CALLER's runner (`--require-hashes --only-binary :all:`).
+# Why hashed: the action runs under a provisioner identity with IAM-admin rights; a swapped PyPI
+# artefact would run beside it. ONE hash on purpose: the cp312 manylinux x86_64 wheel (ubuntu-latest,
+# the runner's system python3 = CPython 3.12). Another python or an arm runner fails loudly with no
+# matching hash; add that wheel's line deliberately. pyyaml has no dependencies.
+#
+# Update (2 commands, then compare):
+#   pip download pyyaml==<v> --only-binary :all: --no-deps --platform manylinux2014_x86_64 \
+#       --python-version 3.12 --implementation cp -d <dir>
+#   shasum -a 256 <dir>/*.whl      # must equal the digest at https://pypi.org/pypi/PyYAML/<v>/json
+pyyaml==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc

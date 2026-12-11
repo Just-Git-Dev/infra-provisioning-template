@@ -114,6 +114,11 @@ which pins a **full commit SHA**, not `@v1`.
   (`HANDLERS`/`PRUNERS`, `context(target)`, `preflight(ctx)`, `label(key, target, ctx)`).
   Core, the CLI and existing providers stay untouched.
 
+- **Every `pip install` is hash-locked.** `action.yml` installs `requirements-action.txt` (one pyyaml x86_64
+  cp312 hash) with `--require-hashes --only-binary :all:`; the CI gate installs `requirements-ci.txt`, generated
+  by `make lock` from `requirements-ci.in`. Never add an unhashed install (`tests/test_hash_locked_installs.py`).
+  Update recipes: README "Local gate". A caller runner with another python/CPU fails loudly, by design.
+
 ## Before you push
 
 ```bash

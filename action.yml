@@ -41,9 +41,12 @@ inputs:
 runs:
   using: composite
   steps:
+    # Hash-locked (requirements-action.txt): this runs on the caller's runner beside the provisioner
+    # identity. The path comes from the runner-set GITHUB_ACTION_PATH, not `${{ }}` interpolation.
     - name: Ensure PyYAML
       shell: bash
-      run: python3 -m pip install --quiet pyyaml
+      run: |
+        python3 -m pip install --quiet --require-hashes --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements-action.txt"
 
     # Every caller-controlled value reaches the shell through `env:`, never through
     # `${{ }}` interpolation into the script body. Interpolation splices the raw string
