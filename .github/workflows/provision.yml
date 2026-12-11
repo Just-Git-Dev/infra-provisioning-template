@@ -80,7 +80,7 @@ jobs:
       # credentials and rewrites IAM, so a moved tag is a supply-chain event. The
       # trailing comment is the human-readable version. Bump both together.
       - name: Provision
-        uses: Just-Git-Dev/infra-provisioning-template@a016dda21da2c6f27471023523176cd891fb6832 # v1.7.0
+        uses: Just-Git-Dev/infra-provisioning-template@d09be780faef6f1ef7be8b63dc8c79bf1fca3d1e # v1.16.0
         with:
           project: ${{ inputs.project }}
           apply:   ${{ inputs.apply }}
