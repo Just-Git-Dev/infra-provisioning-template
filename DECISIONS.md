@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-41 entries. Newest first.
+42 entries. Newest first.
 
+- [2026-12-11 — Every pip install is hash-locked](#2026-12-11--every-pip-install-is-hash-locked)
 - [2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back](#2026-12-09--registry-readers-are-derived-from-the-consumers-config-image_consumers-with-a-policy-troubleshooter-read-back)
 - [2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)](#2026-12-09--prune-foreign_members-lists-repositories-as-jsonname-valuename-prints-the-short-name-rca)
 - [2026-12-09 — Anchor scripts: gcloud | grep -q under pipefail read a bound role as absent (SIGPIPE race)](#2026-12-09--anchor-scripts-gcloud--grep--q-under-pipefail-read-a-bound-role-as-absent-sigpipe-race)
@@ -48,6 +49,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-11 — Every pip install is hash-locked
+
+**Context.** `action.yml` installed PyYAML with an unpinned `pip install pyyaml` on the caller's runner, and the CI gate's `requirements-ci.txt` was version-pinned but unhashed. The action runs under a provisioner identity with IAM-admin rights, so a swapped PyPI artefact would run beside that identity.
+
+**Decision.** Every `pip install` is hash-locked (`--require-hashes --only-binary :all:`, `-r` a hashed file). The action installs `requirements-action.txt`: one pyyaml 6.0.3 line, hashing only the cp312 manylinux x86_64 wheel, maintained by hand with a 2-command recipe (`pip download` for that platform, then `shasum -a 256` compared with PyPI's JSON). A caller runner with another python or CPU fails loudly with no matching hash, by design. The CI gate's `requirements-ci.txt` is generated with every platform's hashes by `make lock` (a pinned `pip-tools` in `.venv-lock`, from `requirements-ci.in`); `make venv` installs it with `--require-hashes`. `make lock` is a maintenance command, not part of `make ci`. `tests/test_hash_locked_installs.py` fails `make ci` on any unhashed install, on a file with an unhashed line, and when the `.in` and `.txt` versions disagree.
+
+**Rulings.** Owner rulings Q2, Q3, Q5, Q6 of 2026-12-11: hash the CI requirements too (Q2), one x86_64 hash and no aarch64 (Q3), fix the action's install in this repo first and release (Q5), `pip-tools` plus `make lock` for the generated file (Q6). Supersedes nothing.
 
 ## 2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back
 

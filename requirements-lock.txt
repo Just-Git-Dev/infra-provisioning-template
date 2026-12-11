@@ -1,0 +1,3 @@
+# The tool `make lock` uses to generate requirements-ci.txt (a laptop maintenance tool, installed into
+# .venv-lock; it never runs in CI or in the action, so it is pinned but NOT hash-locked).
+pip-tools==7.5.2

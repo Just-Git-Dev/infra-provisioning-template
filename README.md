@@ -516,6 +516,19 @@ the same make targets, so the two cannot drift (`tests/test_ci_make_targets.py` 
   shellcheck/actionlint must equal CI's pinned versions, else it prints the install hint),
   `actionlint`, `canary`, `shellcheck`, `composite` (the composite action's `run:` bodies), `pinned`,
   then the laptop-only `names` (below).
+- **Every `pip install` is hash-locked** (`pip install --require-hashes --only-binary :all: -r <hashed file>`),
+  because this action runs under a provisioner identity with IAM-admin rights and a swapped PyPI artefact
+  would run beside it. `tests/test_hash_locked_installs.py` fails `make ci` on an unhashed install in
+  `action.yml` or `.github/workflows/`. Two files, two update paths:
+  - `requirements-ci.txt` (the CI gate's deps, every platform's hashes) is GENERATED from
+    `requirements-ci.in` by `make lock` (a pinned `pip-tools`, `requirements-lock.txt`, in `.venv-lock`).
+    Edit the `.in`, run `make lock`, commit both. `make lock` is a maintenance command, not part of `make ci`.
+  - `requirements-action.txt` (what `action.yml` installs on the CALLER's runner) is hand-maintained with ONE
+    hash: the cp312 manylinux x86_64 wheel. Update: `pip download pyyaml==<v> --only-binary :all: --no-deps
+    --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp -d <dir>`, then
+    `shasum -a 256 <dir>/*.whl` and compare with `https://pypi.org/pypi/PyYAML/<v>/json`.
+  - Runner-python risk: that hash fits CPython 3.12 on x86_64 (`ubuntu-latest`). A caller runner with another
+    python or an arm CPU fails loudly with no matching hash, by design; add its line deliberately.
 - `make names` (laptop only, not in CI): this repo is public and names no consumer project, person
   or org id. The check reads a list of forbidden patterns that is NOT in the repo (the list would
   itself be a mention): `$NAME_DENYLIST_FILE`, else `~/.config/jgd/public-denylist.txt`. It scans

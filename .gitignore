@@ -6,3 +6,4 @@ __pycache__/
 .ci-canary/
 .ci-action-steps.sh
 .pytest_cache/
+.venv-lock/
