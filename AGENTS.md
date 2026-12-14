@@ -122,10 +122,11 @@ which pins a **full commit SHA**, not `@v1`.
 ## Before you push
 
 ```bash
-make ci    # exactly what ci.yml runs (seams stubbed, no cloud); `make hooks` installs the pre-push hook
+make prepush    # the fast publish checks the pre-push hook runs; `make hooks` installs the hook
 ```
 
-See README "Local gate".
+The suites run in GitHub CI (the merge gate), not on the laptop (owner rule 2026-12-14); reproduce one
+CI job with `make <target>`. `make ci` is retired and exits non-zero. See README "Local gate".
 
 `main` is protected: PR required, `test` / `shellcheck` / `third-party actions are
 SHA-pinned` must pass, and admins are not exempt.

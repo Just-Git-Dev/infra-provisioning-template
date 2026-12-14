@@ -1,5 +1,5 @@
-# Local gate == CI. `make ci` runs exactly the checks .github/workflows/ci.yml runs, in CI's
-# order; ci.yml calls the same targets, so the two cannot drift (tests/test_ci_make_targets.py
+# Fast publish checks: the pre-push hook AND ci.yml run them; the test suites run in CI only (owner
+# rule 2026-12-14). ci.yml calls the same targets, so the two cannot drift (tests/test_ci_make_targets.py
 # fails if they do). Tool pins below must equal the SC_VERSION / AL_VERSION in ci.yml.
 SHELL := bash
 .SHELLFLAGS := -eo pipefail -c
@@ -7,35 +7,49 @@ SHELL := bash
 SHELLCHECK_VERSION := 0.11.0
 ACTIONLINT_VERSION := 1.7.12
 
+# A fetched gitleaks (see tools-gitleaks) goes first on PATH for every target.
+export PATH := $(CURDIR)/.tools/bin:$(PATH)
+
 # Commits whose messages `make names` scans. The pre-push hook pins the tree to the pushed commit,
 # so origin/main..HEAD is exactly what is being pushed.
 NAMES_RANGE ?= origin/main..HEAD
 
-# Order = CI's order. Add a check by adding a target and listing it here AND in ci.yml.
-CHECKS := venv tests tools actionlint canary shellcheck composite pinned
-# Laptop-only, run by `make ci` after CHECKS: they need something CI does not have (the name list).
-LOCAL_CHECKS := names
-ALL_CHECKS := $(CHECKS) $(LOCAL_CHECKS)
+# Fast publish checks: the hook AND ci.yml run them (owner rule 2026-12-14); order here is the
+# hook's run order. Add a check by adding a target, listing it here and calling it in ci.yml.
+PREPUSH_CHECKS := tools actionlint canary shellcheck composite pinned
+# Laptop-only, run by the hook after PREPUSH_CHECKS. secrets scans only the pushed commits.
+LOCAL_CHECKS := names secrets
+# ci.yml runs these; the laptop runs one on demand (make <target>), never as a set (owner rule
+# 2026-12-14: a public repo runs its test suites in GitHub CI). venv is reached from the hook only
+# as a prerequisite of composite and pinned.
+CI_ONLY_CHECKS := venv tests
+# Everything ci.yml must call. Derived; no aggregate target runs it.
+CHECKS := $(PREPUSH_CHECKS) $(CI_ONLY_CHECKS)
 
 # CI runs python3.12; prefer it, then 3.13 (the laptop's python3 may be newer with no pytest).
 PYBIN := $(shell command -v python3.12 || command -v python3.13 || command -v python3)
 VENV := .venv
 PY := $(VENV)/bin/python
 
-.PHONY: ci hooks $(ALL_CHECKS)
+.PHONY: prepush ci hooks $(CHECKS) $(LOCAL_CHECKS) tools-gitleaks
 
-ci:
+# The pre-push hook's gate: the fast publish checks only, in the lists' order.
+prepush:
 	@if [ "$$(git config core.hooksPath 2>/dev/null)" != ".githooks" ]; then \
-	  echo "ci: warning: pre-push hook not installed; run 'make hooks'"; fi
-	@n=0; for t in $(ALL_CHECKS); do \
-	  echo "== ci: $$t"; \
-	  $(MAKE) --no-print-directory $$t || { echo "ci: FAILED at target '$$t' ($$n of $(words $(ALL_CHECKS)) checks passed before it)"; exit 1; }; \
+	  echo "prepush: warning: pre-push hook not installed; run 'make hooks'"; fi
+	@start=$$(date +%s); n=0; for t in $(PREPUSH_CHECKS) $(LOCAL_CHECKS); do \
+	  echo "== prepush: $$t"; \
+	  make --no-print-directory $$t || { echo "prepush: FAILED at target '$$t' ($$n of $(words $(PREPUSH_CHECKS) $(LOCAL_CHECKS)) checks passed before it)"; exit 1; }; \
 	  n=$$((n+1)); \
-	done; echo "ci: OK, $$n of $(words $(ALL_CHECKS)) checks ran and passed ($(words $(LOCAL_CHECKS)) laptop-only: $(LOCAL_CHECKS))"
+	done; echo "prepush: OK, $$n of $(words $(PREPUSH_CHECKS) $(LOCAL_CHECKS)) checks ran and passed, $$(( $$(date +%s) - start ))s"
+
+# Retired: a stale "run make ci before pushing" must fail loudly, not run suites on the laptop.
+ci:
+	@echo "make ci is retired: the hook runs \`make prepush\`; the suites run in GitHub CI on the pull request; to reproduce one CI job run \`make <target>\`" >&2; exit 2
 
 hooks:
 	git config core.hooksPath .githooks
-	@echo "pre-push hook installed (core.hooksPath=.githooks); bypass: git push --no-verify"
+	@echo "pre-push hook installed (core.hooksPath=.githooks)"
 
 # Build .venv from the pinned requirements on first run; rebuild when the file changes.
 venv: $(VENV)/.stamp
@@ -75,6 +89,7 @@ tests: venv
 	$(PY) tests/test_ci_make_targets.py
 	$(PY) tests/test_pre_push_hook.py
 	$(PY) tests/test_hash_locked_installs.py
+	$(PYBIN) scripts/test_check_secrets.py
 
 # Fails when a local linter differs from the version CI pins: another version is not the same gate.
 tools:
@@ -120,3 +135,13 @@ pinned: venv
 names:
 	$(PYBIN) scripts/test_check_names.py
 	NAMES_RANGE="$(NAMES_RANGE)" $(PYBIN) scripts/check_names.py --root .
+
+# The local secret scanner, vendored from the fleet skill public-secret-guard (never edit
+# scripts/check_secrets.py here). Scans only the commits being pushed (PUSH_RANGES_FILE, set by the
+# hook; unset means HEAD --not --remotes). Laptop-only (LOCAL_CHECKS).
+secrets: tools-gitleaks
+	$(PYBIN) scripts/check_secrets.py --root .
+
+# Fetch the pinned gitleaks into the gitignored .tools/bin (checksum verified; idempotent).
+tools-gitleaks:
+	$(PYBIN) scripts/check_secrets.py --install
