@@ -7,3 +7,4 @@ __pycache__/
 .ci-action-steps.sh
 .pytest_cache/
 .venv-lock/
+.tools/

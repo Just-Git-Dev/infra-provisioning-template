@@ -505,24 +505,36 @@ python3 tests/test_engine.py && python3 tests/test_kubernetes.py   # seams stubb
 
 ## Local gate
 
-`make ci` runs exactly the checks `.github/workflows/ci.yml` runs, in CI's order; `ci.yml` calls
-the same make targets, so the two cannot drift (`tests/test_ci_make_targets.py` fails if they do).
+The pre-push hook runs `make prepush`: the fast publish checks (`PREPUSH_CHECKS`: `tools`,
+`actionlint`, `canary`, `shellcheck`, `composite`, `pinned`), then the laptop-only `LOCAL_CHECKS`
+(`names`, and `secrets`, a pinned gitleaks scan of only the commits being pushed).
+Why: this repo is public, so a pushed branch is public at once; the hook keeps only the checks that
+guard publishing, and the suites run in GitHub CI, not on the laptop (owner rule 2026-12-14). CI runs
+every check and is the merge gate. `ci.yml` calls the same make targets as the hook, so the two cannot
+drift (`tests/test_ci_make_targets.py` fails if they do). To reproduce one CI job, run
+`make <target>`. `make ci` is retired: it exits non-zero and names `make prepush`.
 
 - `make hooks` once per clone: installs the committed pre-push hook (`core.hooksPath=.githooks`).
-- `make ci` before pushing (the hook runs it for you). It stops at the first failing check, names
-  the target, and prints how many checks ran.
-- What it runs: `venv` (`.venv` built from `requirements-ci.txt`, the same file CI installs),
-  `tests` (engine, kubernetes, bootstrap anchors, and the gate's own tests), `tools` (local
-  shellcheck/actionlint must equal CI's pinned versions, else it prints the install hint),
-  `actionlint`, `canary`, `shellcheck`, `composite` (the composite action's `run:` bodies), `pinned`,
-  then the laptop-only `names` (below).
+- `make prepush` is what the hook runs. It stops at the first failing check, names the target, and
+  prints how many checks ran (`prepush: OK, N of N checks ran and passed`). `composite` and `pinned`
+  need `.venv`, so a fresh clone's first run builds it once.
+- `make secrets` (laptop only) scans only the commits being pushed with a pinned gitleaks
+  (`make tools-gitleaks` installs it, checksum-verified, into the gitignored `.tools/bin`). A real
+  finding blocks the push; the secret is removed from the commits and rotated, never waived. A false
+  positive can be listed in `.secret-scan-waivers.json` by fingerprint, with a reason of at least 20
+  characters. The scan fails closed when it cannot run.
+- What CI runs, each one a make target you can run on demand: `venv` (`.venv` built from
+  `requirements-ci.txt`, the same file CI installs), `tests` (engine, kubernetes, bootstrap anchors,
+  and the gate's own tests), plus the `PREPUSH_CHECKS` above: `tools` (local shellcheck/actionlint
+  must equal CI's pinned versions, else it prints the install hint), `actionlint`, `canary`,
+  `shellcheck`, `composite` (the composite action's `run:` bodies) and `pinned`.
 - **Every `pip install` is hash-locked** (`pip install --require-hashes --only-binary :all: -r <hashed file>`),
   because this action runs under a provisioner identity with IAM-admin rights and a swapped PyPI artefact
-  would run beside it. `tests/test_hash_locked_installs.py` fails `make ci` on an unhashed install in
+  would run beside it. `tests/test_hash_locked_installs.py` fails CI on an unhashed install in
   `action.yml` or `.github/workflows/`. Two files, two update paths:
   - `requirements-ci.txt` (the CI gate's deps, every platform's hashes) is GENERATED from
     `requirements-ci.in` by `make lock` (a pinned `pip-tools`, `requirements-lock.txt`, in `.venv-lock`).
-    Edit the `.in`, run `make lock`, commit both. `make lock` is a maintenance command, not part of `make ci`.
+    Edit the `.in`, run `make lock`, commit both. `make lock` is a maintenance command, not part of `make prepush`.
   - `requirements-action.txt` (what `action.yml` installs on the CALLER's runner) is hand-maintained with ONE
     hash: the cp312 manylinux x86_64 wheel. Update: `pip download pyyaml==<v> --only-binary :all: --no-deps
     --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp -d <dir>`, then
@@ -535,14 +547,14 @@ the same make targets, so the two cannot drift (`tests/test_ci_make_targets.py` 
   tracked files and the messages of the commits being pushed (`NAMES_RANGE`, default
   `origin/main..HEAD`). It prints only `file:line: pattern #k`, never the matched text, and FAILS
   when no list is found. Not covered: PR titles and descriptions, web edits, and pushes from
-  another machine or with `--no-verify`.
+  another machine.
   `scripts/check_names.py` is vendored: change the canonical copy and re-vendor, never edit it here.
 - The hook checks the commit being pushed, not just the tree: it refuses a dirty tree, or a pushed
   ref whose sha is not `HEAD`, and says what to do. It scrubs git's env before running checks.
 - Over ssh GitHub can drop the idle connection while the hook runs (rc 141/128); then push over
   HTTPS with the global git config skipped:
   `GIT_CONFIG_GLOBAL=/dev/null git push https://github.com/Just-Git-Dev/infra-provisioning-template.git <branch>`.
-- Emergency bypass only: `git push --no-verify`. CI still runs the same checks.
+- The hook is the whole local gate and no bypass is offered; CI runs every check on the pull request.
 - Why: DECISIONS.md, "Local gate == CI".
 
 ## Bootstrap (`bootstrap/`)

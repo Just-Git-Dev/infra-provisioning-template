@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-42 entries. Newest first.
+43 entries. Newest first.
 
+- [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
 - [2026-12-11 — Every pip install is hash-locked](#2026-12-11--every-pip-install-is-hash-locked)
 - [2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back](#2026-12-09--registry-readers-are-derived-from-the-consumers-config-image_consumers-with-a-policy-troubleshooter-read-back)
 - [2026-12-09 — prune foreign_members lists repositories as json(name): value(name) prints the short name (RCA)](#2026-12-09--prune-foreign_members-lists-repositories-as-jsonname-valuename-prints-the-short-name-rca)
@@ -49,6 +50,18 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan
+
+**What:** the pre-push hook now runs `make prepush` instead of `make ci`. `make prepush` runs the fast publish checks (`PREPUSH_CHECKS`: tools, actionlint, canary, shellcheck, composite, pinned) and then the laptop-only checks (`LOCAL_CHECKS`: names, secrets). The test suites (`CI_ONLY_CHECKS`: venv, tests) run only in GitHub CI, which is the merge gate. `make ci` is retired: it exits 2 and names `make prepush`. The hook no longer suggests bypassing it.
+
+**Why:** owner rule 2026-12-14. A public repo runs its tests in GitHub Actions, which is free and unlimited for public repos. A pushed branch of a public repo is public at once, so the laptop keeps only the checks that guard what gets published: lint, names, and a secret scan.
+
+**Secret scan:** `make secrets` runs a vendored copy of the fleet scanner (`scripts/check_secrets.py`, `scripts/secret_scan_pins.json`, `scripts/test_check_secrets.py`; written by the scanner skill's `vendor.sh`, never by hand). It runs pinned gitleaks over exactly the commits being pushed. The hook passes those commits in a ranges file (`PUSH_RANGES_FILE`), which is deleted on exit. `make tools-gitleaks` downloads gitleaks and checks its sha256. With no network and no cached binary, the push is refused, by design. `.secret-scan-waivers.json` starts empty. CI installs the same pinned gitleaks in the `test` job and runs the scanner's own tests there.
+
+**`venv` stays CI-only** but can be reached from the hook, as a prerequisite of `composite` and `pinned`. It installs tools and runs no suite.
+
+**Tests:** `tests/test_ci_make_targets.py` checks the three lists, that the hook reaches no suite, the `make ci` stub, the scanner wiring and the gitleaks pin. `tests/test_pre_push_hook.py` checks that the hook runs exactly `make prepush`, the ranges file for six push shapes, and that no bypass text remains. Both were red first (6 and 9 failing) and are now green (32 passed).
 
 ## 2026-12-11 — Every pip install is hash-locked
 
