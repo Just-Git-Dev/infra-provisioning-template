@@ -196,6 +196,30 @@ def test_zero_examined_is_fine_when_no_deployed_by_exists():
     assert msg is None and "examined 0 secret(s)" in out, (msg, out)
 
 
+def _no_call(args):
+    raise AssertionError(f"project-owned: the secret audit must make no gcloud call, got {args!r}")
+
+
+def test_secret_audit_reports_skipped_when_project_owned():
+    """Mode on: the expected policy comes from `deployed_by`, which is refused there, so "examined
+    0" alone would read like a clean result. The audit says it skipped, makes no gcloud call, and
+    passes in the report, the apply and the prune."""
+    owned = {"project": {"accounts": "project-owned"}, "service_accounts": [{"name": "keeper"}]}
+    for registry, header in ((P.HANDLERS, "secret_audit:"), (P.PRUNERS, "audit secret_audit:")):
+        for dry in (True, False):
+            rec, out, msg = run(registry["secret_audit"], owned, _no_call, dry=dry)
+            lines = out.splitlines()
+            assert msg is None, (msg, out)
+            assert lines == [header,
+                             "  · skipped, project-owned: the project's own workflow writes and "
+                             "reports each <d>-env policy",
+                             "secret_audit: examined 0 secret(s), skipped, project-owned"], lines
+            assert rec.calls == [], rec.calls
+    # control, the key absent: unchanged, the audit still reads each expected secret
+    rec, out, msg = run(P.HANDLERS["secret_audit"], cfg("api"), secret_reads({}))
+    assert msg is None and "skipped" not in out and "examined 0 secret(s) (1 absent" in out, out
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

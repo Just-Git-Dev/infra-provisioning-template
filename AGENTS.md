@@ -90,26 +90,36 @@ which pins a **full commit SHA**, not `@v1`.
   `SERVICE_AGENTS` in `providers/gcp.py` maps each name to its agent domain and FIXED role(s)
   (`pubsub` -> `gcp-sa-pubsub` -> `serviceAccountTokenCreator`); the member is derived from the
   project number (read-only `gcloud projects describe`, fails loudly). Widening the allowlist is a
-  decision, not a commit.
+  decision, not a commit. With `project.accounts: project-owned` it also makes and writes the
+  `<deployable>-run` accounts; this config declares none of them. `sa_audit` then counts a live
+  account whose description starts `[project-owned] ` (`PROJECT_OWNED_MARKER`) as project-made, not
+  an orphan, and does not read its policy; without the key such an account is an orphan with a hint.
+  The mode refuses `deployed_by` and a declared `[project-owned]` description (`validate()`).
 - **`secret_audit` is detect-only** (owner ruling 24). For each `<d>-run` that names
   `deployed_by: [<d>-deployer]`, it reads the policy of secret `<d>-env` and flags anything but
   `<d>-run` → `secretAccessor` and `<d>-deployer` → `secretAccessor` + `secretVersionManager` +
   `viewer` (a missing line, an extra member or role, any IAM condition). The expectation is derived
   from the JGD config alone, never from the repos register. It never mutates, prints
   `examined N secret(s)`, treats an absent secret as `info` (not examined), and its `--prune`
-  variant fails on a finding only (all absent prints the absent count, exit 0). Run it alone with
+  variant fails on a finding only (all absent prints the absent count, exit 0). With
+  `project.accounts: project-owned` there is no `deployed_by`, so it makes no gcloud call and prints
+  `examined 0 secret(s), skipped, project-owned` (no warning, never fails). Run it alone with
   `--only secret_audit`; the secret's policy has one writer, the project's `repos-secrets`.
 - **`principals` is the one block whose member is a HUMAN.** Top-level (not under an SA), kind
   `service_accounts` only, and the role must be in `bootstrap/principal-grantable-roles.txt`.
   IAM does not gate it — `modifiedGrantsByRole` covers project/folder/org policies, not SA
   resource policies — so that file *is* the control. Widening it, or adding a kind, is a
-  decision, not a commit.
+  decision, not a commit. A target SA absent but declared in the same config (not `retire: true`)
+  is planned in a dry-run (`~ would` per role, counted); an apply and an undeclared SA still exit.
 - **`foreign_members` is the one block whose member is ANOTHER project's service account.**
   Top-level, project roles from the engine's `bootstrap/foreign-grantable-roles.txt` (and the
   config root's `grantable-roles.txt`), `serviceAccount:` members that are none of this project's
   identities (own SAs, compute/App Engine defaults, its agents, the provisioner), a required
   `reason`, no conditions or capabilities. Prune touches only declared members; a grant is
-  withdrawn with a `revoke: true` tombstone, never by deleting the entry.
+  withdrawn with a `revoke: true` tombstone, never by deleting the entry. A line of the roles file
+  ending `repository-only` (the Artifact Registry writer) is allowed only under `resource_roles:
+  artifact_repositories`: `foreign_grantable_roles()` leaves it out, `foreign_repository_roles()`
+  adds it, and the engine's plan-time check (not IAM) enforces it. Prune stays on the first set.
 - **Adding a provider is a new `providers/<kind>.py`** satisfying the contract core drives
   (`HANDLERS`/`PRUNERS`, `context(target)`, `preflight(ctx)`, `label(key, target, ctx)`).
   Core, the CLI and existing providers stay untouched.

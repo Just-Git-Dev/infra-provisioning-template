@@ -30,7 +30,9 @@ def _gout(live):
     def gout(args, project=None):
         j = " ".join(args)
         if args[:2] == ["iam", "service-accounts"] and args[2] == "list":
-            return em
+            if "--format=value(email)" in args:
+                return em
+            return json.dumps([{"email": em, "description": ""}])
         if args[:2] == ["iam", "service-accounts"] and args[2] == "describe":
             return "x\t" + P._described("") if args[3] == em else ""
         if args[:2] == ["iam", "service-accounts"] and args[2] == "get-iam-policy":

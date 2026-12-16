@@ -1339,12 +1339,84 @@ def test_principals_rejects_unknown_kind():
 def test_principals_absent_target_sa_fails_loud():
     """Mirrors ensure_resource_roles: we BIND, never create — and a silent skip would make
     a clean plan a lie about access that does not exist."""
+    cfg = _principals_cfg()
+    del cfg["service_accounts"]          # the account is NOT declared here: the exit stands
     try:
-        drive(P.ensure_principals, _principals_cfg(), lambda args: "")
+        drive(P.ensure_principals, cfg, lambda args: "")
     except SystemExit as e:
         assert "log-reader" in str(e)
     else:
         raise AssertionError("expected a loud exit for an absent service account")
+
+
+def _apply_principals(cfg, gmap):
+    """Run ensure_principals as an APPLY with gout stubbed from gmap; (out, SystemExit message or
+    None, recorded gcloud argv). Restores the dry-run gate for the tests after it."""
+    core.DRY = False
+    calls = []
+    P.gout = lambda args, project=None: gmap(args)
+    P.gcloud = lambda args, project=None, check=True: calls.append(list(args)) or \
+        subprocess.CompletedProcess(args, 0, "", "")
+    buf, msg = io.StringIO(), None
+    try:
+        with redirect_stdout(buf):
+            try:
+                P.ensure_principals(cfg, "p")
+            except SystemExit as e:
+                msg = str(e)
+    finally:
+        core.DRY = True
+    return buf.getvalue(), msg, calls
+
+
+def test_principals_dry_run_would_bind_for_same_config_sa():
+    """A from-empty dry-run: the account is declared in the same config, so the apply creates it
+    first. Plan one `~ would` line per role (counted), read no policy, go on."""
+    core.MUTATIONS = 0
+    reads = []
+
+    def gmap(args):
+        reads.append(list(args))
+        return ""
+    out = drive(P.ensure_principals, _principals_cfg(), gmap)
+    assert (f"  ~ would   bind {_TOKEN_CREATOR} on service account log-reader "
+            f"→ user:someone@example.com") in out, out
+    assert core.MUTATIONS == 1, core.MUTATIONS
+    assert not any("get-iam-policy" in a for a in reads), reads
+
+
+def test_principals_dry_run_goes_on_to_the_next_principal_after_an_absent_declared_sa():
+    cfg = _principals_cfg()
+    cfg["principals"].append({"member": "group:ops@example.com",
+                              "resource_roles": {"service_accounts": {
+                                  "log-reader": ["iam.serviceAccountTokenCreator"]}}})
+    out = drive(P.ensure_principals, cfg, lambda args: "")
+    assert out.count("~ would") == 2 and "group:ops@example.com" in out, out
+
+
+def test_principals_still_exits_for_undeclared_sa():
+    """Declared here is the only reason to plan an absent account: an undeclared one exits in a
+    dry-run and in an apply, with today's message. A `retire: true` entry is not declared."""
+    for retired in (False, True):
+        cfg = _principals_cfg()
+        cfg["service_accounts"] = [{"name": "log-reader", "retire": True}] if retired else []
+        try:
+            drive(P.ensure_principals, cfg, lambda args: "")
+        except SystemExit as e:
+            assert ("principals: service account 'log-reader' does not exist in p. Declare it "
+                    "under `service_accounts:`") in str(e), str(e)
+        else:
+            raise AssertionError("expected a loud exit in a dry-run")
+        out, msg, calls = _apply_principals(cfg, lambda args: "")
+        assert msg and "does not exist in p" in msg and calls == [], (msg, calls)
+
+
+def test_principals_apply_still_exits_when_a_declared_account_is_absent():
+    """In an apply `service_accounts` has just created the account; one that is still absent
+    after the wait is a failure, never a plan."""
+    out, msg, calls = _apply_principals(_principals_cfg(), lambda args: "")
+    assert msg and "principals: service account 'log-reader' does not exist in p" in msg, (msg, out)
+    assert calls == [], calls
 
 
 def test_principals_none_declared_skips():
@@ -1687,6 +1759,25 @@ def test_wif_bind_on_a_new_sa_retried():
                    fail=_first(SA_NOT_FOUND, "x@p.iam.gserviceaccount.com"))
     assert st["exit"] is None, st["exit"]
     assert len(st["binds"]) == 2 and st["sleeps"] == [2], (st["binds"], st["sleeps"])
+
+
+def test_from_empty_dry_run_runs_every_handler():
+    """A project with nothing in it: every read is empty. The dry-run must plan the whole config,
+    not stop at the first block that binds on an account the apply would create."""
+    cfg = {"project": {"gcp_id": "p", "github_org": "org", "gcp_number": "42"},
+           "wif": {"pool": "pl", "provider": "pr"},
+           "service_accounts": [{"name": "log-reader", "roles": ["logging.viewer"]},
+                                {"name": "api-run"},
+                                {"name": "ci", "wif_repos": ["org/repo"], "act_as": ["api-run"]}],
+           "principals": _principals_cfg()["principals"]}
+    core.MUTATIONS = 0
+    out = ""
+    for name, handler in P.HANDLERS.items():
+        out += drive(handler, cfg, lambda args: "42" if args[:2] == ["projects", "describe"] else "")
+    for name in P.HANDLERS:
+        header = {"sa_audit": "sa_audit:", "secret_audit": "secret_audit:"}.get(name, f"{name}:")
+        assert header in out, (name, out)
+    assert "~ would   bind roles/iam.serviceAccountTokenCreator on service account log-reader" in out, out
 
 
 if __name__ == "__main__":

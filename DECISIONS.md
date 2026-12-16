@@ -392,6 +392,8 @@ is existing behaviour, not changed here. Pub/Sub foreign grants stay out of scop
 
 **Alternatives.** Add PERMISSION_DENIED (or "may not exist") to `_ABSENT_MARKERS`: that would hide real permission faults on every read. Treat a denied read of a retired SA as deleted: that cannot tell a soft-deleted SA from a live one the identity cannot read, which matters to `retire_check`. Apply the list rule to non-retired SAs too: such an SA cannot be re-created for 30 days anyway, so a crash is the honest signal.
 
+**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run.
+
 ## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
 
 **Decision.** A role bind that names a service account (SA) created earlier in the same apply is retried when it fails because GCP cannot see the SA yet: up to 7 attempts, waiting 2, 4, 8, 16, 30 and 30 s between them (90 s), then the run fails with a message naming the SA and saying it waited 90 s. Everything else fails at once, as before.

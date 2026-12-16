@@ -274,6 +274,24 @@ def test_prune_withdraws_a_consumer_identity_that_is_no_longer_derived():
     assert all(f"--member={gone}" in c for c in removes), removes
 
 
+def test_prune_leaves_a_consumers_undeclared_writer_alone():
+    """Prune's reach is the PROJECT-WIDE list (the reader only): the writer a consumer identity
+    holds on a repository, once it is no longer derived, is not declared and is not this prune's
+    to remove. A hand-written writer line is withdrawn with `revoke: true`, as any other."""
+    writer = "roles/artifactregistry.writer"
+    gone = _sa("old-deployer")                  # a consumer identity, no longer derived
+    other = "serviceAccount:someone@elsewhere.iam.gserviceaccount.com"
+    live = {BACKEND: [(READER, WEB_DEP), (writer, gone), (writer, other)]}
+    rec, out, msg = _run("prune", _prod_cfg(), live, allow_extra=writer + "\n")
+    assert msg is None, (msg, out)
+    assert rec.calls == [], rec.calls
+    # control: the same identity's undeclared READER is withdrawn, so the writer is skipped on
+    # purpose and not because nothing was looked at
+    rec, out, msg = _run("prune", _prod_cfg(), {BACKEND: [(READER, gone), (writer, gone)]})
+    removes = _muts(rec, "remove-iam-policy-binding")
+    assert len(removes) == 1 and f"--role={READER}" in removes[0] and f"--member={gone}" in removes[0], removes
+
+
 def test_prune_keeps_a_hand_declared_consumer_identity():
     smoke = _sa("github-smoke-reader")
     cfg = _prod_cfg(foreign=[{"member": smoke, "reason": "smoke reads digests",

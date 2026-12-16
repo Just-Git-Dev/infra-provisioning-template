@@ -256,6 +256,18 @@ def _described(purpose):
 
 PROVISIONER_SA = "infra-provisioner"   # anchor-owned SA (not declared in configs)
 
+# `project.accounts: project-owned` (DECISIONS 2026-12-16): the project's own automation makes its
+# service accounts and writes who may act as them; this config declares none of those. A live
+# account whose description starts with the marker is one the project made. The config repo's
+# tests look for PROJECT_OWNED to prove the pinned engine knows the mode (an older engine ignores
+# the key silently); the shared register workflows write the same marker.
+PROJECT_OWNED = "project-owned"
+PROJECT_OWNED_MARKER = "[project-owned] "
+
+
+def _project_owned(cfg):
+    return (cfg.get("project") or {}).get("accounts") == PROJECT_OWNED
+
 # Mirrors SCOPE_READER_ROLE_ID in bootstrap/fleet-anchor.sh; kept in sync by
 # tests/test_anchor.py::test_engine_and_script_agree_on_the_scope_reader_role.
 SCOPE_READER_ROLE_ID = "jgdScopeIamViewer"
@@ -1057,9 +1069,18 @@ def ensure_principals(cfg, project):
     if not declared:
         c("skip", "no principals declared")
         return
+    here = {sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
     for member, kind, name, ref, roles in declared:
         spec = _RESOURCE_KINDS[kind]
         if not _describe_created(spec["args"]("describe", ref, project), ref):
+            if core.DRY and kind == "service_accounts" and name in here:
+                # Declared in this same config: the apply's `service_accounts` step creates it
+                # first, so plan the binds now. Its policy is not read (it has none yet).
+                for role in roles:
+                    bind(spec["args"]("add-iam-policy-binding", ref, project) +
+                         [f"--member={member}", f"--role={role}"],
+                         project, f"  bind {role} on {spec['noun']} {name} → {member}")
+                continue
             # Same fail-loud rule as ensure_resource_roles: we BIND, never create. A silent
             # skip would make a clean plan a lie about access that does not exist.
             raise SystemExit(
@@ -1153,17 +1174,35 @@ _FOREIGN_RESOURCE_KINDS = {"artifact_repositories"}
 _FOREIGN_MEMBER_RE = re.compile(r"^serviceAccount:[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9.-]*\.[a-z]+$")
 
 
-def foreign_grantable_roles():
-    """Roles a foreign member may hold — the ENGINE's file (core.ROOT), like
-    principal_grantable_roles(): widening it is a reviewed engine change."""
+def _foreign_role_file():
+    """[(qualified role, repository_only), ...] from the ENGINE's bootstrap/foreign-grantable-roles.txt
+    (core.ROOT), like principal_grantable_roles(): widening it is a reviewed engine change. A line is
+    `<role>` or `<role> repository-only`; anything else exits (DECISIONS 2026-12-16)."""
     path = os.path.join(core.ROOT, "bootstrap", "foreign-grantable-roles.txt")
-    roles = set()
+    out = []
     with open(path) as fh:
         for line in fh:
             line = line.split("#", 1)[0].strip()
-            if line:
-                roles.add(_qualify(line))
-    return roles
+            if not line:
+                continue
+            words = line.split()
+            if len(words) > 2 or (len(words) == 2 and words[1] != "repository-only"):
+                raise SystemExit(f"bootstrap/foreign-grantable-roles.txt: cannot read line "
+                                 f"{line!r}; write '<role>' or '<role> repository-only'")
+            out.append((_qualify(words[0]), len(words) == 2))
+    return out
+
+
+def foreign_grantable_roles():
+    """Roles a foreign member may hold on the WHOLE project; a `repository-only` line is left out."""
+    return {role for role, repo_only in _foreign_role_file() if not repo_only}
+
+
+def foreign_repository_roles():
+    """The roles a foreign member may hold on a named Artifact Registry repository: everything in
+    foreign_grantable_roles() plus the `repository-only` lines. Calls foreign_grantable_roles()
+    (not the file again) so a test that patches it governs both sets."""
+    return foreign_grantable_roles() | {role for role, repo_only in _foreign_role_file() if repo_only}
 
 
 def _own_identity(member, cfg, project):
@@ -1193,6 +1232,11 @@ def _foreign_role_list(member, roles, where, allow, narrow):
             raise SystemExit(f"foreign_members: {member}{where}: capability {role!r} is not "
                              f"allowed here — name each role")
         q = _qualify(role)
+        if q not in narrow and not where and q in foreign_repository_roles():
+            raise SystemExit(
+                f"foreign_members: {member} would be granted {q} on the whole project; "
+                f"bootstrap/foreign-grantable-roles.txt allows it only on a named repository "
+                f"(resource_roles: artifact_repositories)")
         if q not in narrow:
             raise SystemExit(
                 f"foreign_members: {member} would be granted {q}{where}, which is not in the "
@@ -1246,6 +1290,7 @@ def _declared_foreign_members(cfg, project, derived_out=None):
     if not entries and not cfg.get("image_consumers"):
         return []
     allow, narrow = grantable_roles(strict=True), foreign_grantable_roles()
+    repo_narrow = foreign_repository_roles()    # `resource_roles` may also carry repository-only roles
     out, seen = [], set()
     derived = _derived_foreign_members(cfg, project, allow, narrow)
     if derived_out is not None:
@@ -1290,7 +1335,8 @@ def _declared_foreign_members(cfg, project, derived_out=None):
                                  f"roles or resource_roles — a tombstone wants nothing; drop them")
             out.append((member, [], True, []))
             continue
-        resources = _foreign_resources(member, block, project, allow, narrow) if block else []
+        resources = (_foreign_resources(member, block, project, allow, repo_narrow)
+                     if block else [])
         if not roles and not resources:
             raise SystemExit(f"foreign_members: {member} declares neither `roles` nor "
                              f"`resource_roles` (to withdraw a grant, set `revoke: true` and run "
@@ -2231,8 +2277,15 @@ def _orphan_findings(cfg, project, live):
     known.add(provisioner_identity(cfg, project)[0].split("@")[0])
     for sa in sas:
         known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
-    listed = [e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
-                              project).splitlines() if e]
+    raw = gout(["iam", "service-accounts", "list", "--format=json(email,description)"], project)
+    try:
+        items = json.loads(raw) if raw.strip() else []     # '' is gout's answer to "Listed 0 items"
+    except ValueError:
+        items = None
+    if not isinstance(items, list) or not all(
+            isinstance(i, dict) and isinstance(i.get("email"), str) for i in items):
+        sys.exit(f"sa_audit: the live service-account list for {project} is not JSON")
+    listed = [(i["email"], i.get("description") or "") for i in items]
     if not listed and live:
         # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
         # read that silently returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it
@@ -2240,15 +2293,40 @@ def _orphan_findings(cfg, project, live):
         sys.exit(f"sa_audit: the live service-account list for {project} came back EMPTY while "
                  f"{len(live)} declared service account(s) exist — the read is not trustworthy, "
                  f"so the orphan check proves nothing")
-    orphans = []
-    for e in listed:
+    owned = _project_owned(cfg)
+    made, orphans, marked_orphans = [], [], set()
+    for e, desc in listed:
         name = e[:-len(suffix)] if e.endswith(suffix) else None
         if name is None or name.startswith("firebase-adminsdk") or name in known:
             continue
+        marked = desc.startswith(PROJECT_OWNED_MARKER)
+        if owned and marked:
+            made.append(name)       # the project made it; this engine does not read its policy
+            continue
         orphans.append(name)
-        c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any deployed_by")
-    print(f"sa_audit: listed {len(listed)} live service account(s), {len(orphans)} orphan(s)")
-    return [f"orphan SA {n} (declare it, or mark it retire: true)" for n in orphans]
+        if marked:
+            marked_orphans.add(name)
+    if owned:
+        if made:
+            c("ok", f"project-made ({len(made)}): {', '.join(sorted(made))}; their policies are "
+                    f"not examined here")
+        else:
+            c("skip", "project-made (0)")
+    mark = PROJECT_OWNED_MARKER.strip()
+    for name in orphans:
+        if owned:
+            c("err", f"ORPHAN {name}: live but not declared, not retire: true, not marked {mark}")
+        elif name in marked_orphans:
+            c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any "
+                     f"deployed_by; marked {mark}, but this config does not set "
+                     f"project.accounts: {PROJECT_OWNED}")
+        else:
+            c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any deployed_by")
+    print(f"sa_audit: listed {len(listed)} live service account(s), "
+          + (f"{len(made)} project-made, " if owned else "") + f"{len(orphans)} orphan(s)")
+    return [(f"orphan SA {n} (marked {mark}: set project.accounts: {PROJECT_OWNED} if the project "
+             f"makes its own accounts; do not declare it here)" if n in marked_orphans else
+             f"orphan SA {n} (declare it, or mark it retire: true)") for n in orphans]
 
 
 def _warn_findings(findings, examined, tail):
@@ -2348,6 +2426,18 @@ def _secret_audit_findings(cfg, project):
     return findings, examined
 
 
+def _secret_audit_skipped(cfg):
+    """With `project.accounts: project-owned` there is no `deployed_by`, so no expected policy: the
+    project's own workflow writes and reports each `<d>-env` policy. Say so (a bare "examined 0"
+    would read like a clean result), make no gcloud call, and let the audit pass."""
+    if not _project_owned(cfg):
+        return False
+    c("skip", "skipped, project-owned: the project's own workflow writes and reports each "
+              "<d>-env policy")
+    print("secret_audit: examined 0 secret(s), skipped, project-owned")
+    return True
+
+
 def _secret_audit_summary(findings, examined, tail, absent=0):
     for f in findings:
         print(f"::warning::secret_audit {f}")
@@ -2361,6 +2451,8 @@ def report_secret_policies(cfg, project):
     """DETECT drift on the policy of every `<d>-env` secret, on EVERY Provision run. Reports
     `::warning::` lines and a count; never fails, never changes anything."""
     print("secret_audit:")
+    if _secret_audit_skipped(cfg):
+        return
     findings, examined = _secret_audit_findings(cfg, project)
     absent = len(_expected_secret_policies(cfg, project)) - examined
     _secret_audit_summary(findings, examined, "a human reviews them; `--prune` fails on them", absent)
@@ -2371,6 +2463,8 @@ def audit_secret_policies(cfg, project):
     info, devops ruling 2026-10-20; gout already fails loudly on an unreadable one). Never removes
     anything: the identity that benefits from a grant must not be the one that removes it."""
     print("audit secret_audit:")
+    if _secret_audit_skipped(cfg):
+        return
     findings, examined = _secret_audit_findings(cfg, project)
     absent = len(_expected_secret_policies(cfg, project)) - examined
     _secret_audit_summary(findings, examined, "not removed by design", absent)
@@ -2593,8 +2687,24 @@ def context(target):
 
 def validate(target):
     """Config-shape check the CLI runs BEFORE preflight, so every mode (even `--only wif`)
-    refuses a malformed `retire: true` entry."""
+    refuses a malformed `retire: true` entry, and a bad `project.accounts`."""
     validate_retired(target)
+    project = target.get("project") or {}
+    if "accounts" not in project:
+        return
+    if project["accounts"] != PROJECT_OWNED:
+        sys.exit(f"project.accounts must be {PROJECT_OWNED!r}, or leave the key out, "
+                 f"got {project['accounts']!r}")
+    for sa in target.get("service_accounts") or []:
+        if "deployed_by" in sa:
+            sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {sa.get('name')!r} "
+                     f"carries deployed_by. The project writes who may act as its accounts; "
+                     f"drop the key.")
+    for sa in target.get("service_accounts") or []:
+        if str(sa.get("description") or "").startswith(PROJECT_OWNED_MARKER.strip()):
+            sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {sa.get('name')!r}: "
+                     f"its description may not start with '{PROJECT_OWNED_MARKER.strip()}', "
+                     f"which marks accounts the project makes")
 
 
 def preflight(project):
