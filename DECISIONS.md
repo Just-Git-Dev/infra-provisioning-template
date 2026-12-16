@@ -103,6 +103,8 @@ project:
 | in the mode, an account with a `deployed_by` key | `project.accounts is project-owned: service account '<name>' carries deployed_by. The project writes who may act as its accounts; drop the key.` |
 | in the mode, a declared `description` starting with `[project-owned]` | `project.accounts is project-owned: service account '<name>': its description may not start with '[project-owned]', which marks accounts the project makes` |
 
+**Order:** `validate()` calls `validate_retired` first, then these checks, in the order of the table.
+
 `deployed_by` is refused because it would make a second writer, and because item 3 would leave its secret unaudited. The engine does not judge account names: a rule such as "no account ending `-run`" belongs to the config repo's tests.
 
 **Names the code must use:** `PROJECT_OWNED = "project-owned"` and `PROJECT_OWNED_MARKER = "[project-owned] "`. The config repo's tests look for the first one, to prove the pinned engine knows the mode. An older engine ignores the key silently.
@@ -115,7 +117,7 @@ project:
 |---|---|
 | `''` (what `gout` returns for "Listed 0 items", `:47-55`) or `[]` | an empty list, never a parse failure. As today: `listed 0` if no declared account is live, else the "came back EMPTY" exit |
 | a JSON list | the accounts |
-| anything else | exits 1: `sa_audit: the live service-account list for <project> is not JSON` |
+| anything else: text that is not JSON, JSON that is not a list, or a list with an entry that is not an object or has no `email` | exits 1: `sa_audit: the live service-account list for <project> is not JSON` |
 
 For each account that is neither known nor excluded:
 
@@ -132,7 +134,7 @@ sa_audit: listed 13 live service account(s), 3 project-made, 0 orphan(s)
 sa_audit: examined 9 service account(s), 0 undeclared binding(s)
 ```
 
-With none yet, the first line is `  · project-made (0)`.
+With none yet, the first line is `  · project-made (0)`. **Order of the lines with the mode on:** the project-made line, then one ORPHAN line per orphan, then the `listed` summary.
 
 Mode on, not marked:
 
@@ -180,9 +182,11 @@ roles/artifactregistry.writer repository-only
 ```
 
 - `foreign_grantable_roles()` keeps its name and meaning: roles allowed on the whole project. It leaves `repository-only` lines out, so it still returns only the reader.
-- New `foreign_repository_roles()`: the set above plus the `repository-only` lines.
+- New `foreign_repository_roles()`: it calls `foreign_grantable_roles()` and adds the `repository-only` lines. It must call it, not read the first set again: the tests patch that function (`tests/test_foreign_members.py:68-82`).
+- Both functions read the file through one shared parser, so both exit on a line it cannot read.
+- `_derived_foreign_members` (`:1384`) still gets the first set: it derives readers only.
 - The file's header says its roles are granted "at PROJECT level". Change that to: "Roles a config may grant to ANOTHER project's service account: on the whole project, or, for a line ending `repository-only`, only on a named Artifact Registry repository". Say there too why the writer is listed: a staging pipeline pushes to the one registry.
-- Any other second word, or a third word, exits 1: `bootstrap/foreign-grantable-roles.txt: cannot read line '<line>'; write '<role>' or '<role> repository-only'`.
+- Any other second word, or a third word, exits 1: `bootstrap/foreign-grantable-roles.txt: cannot read line '<line>'; write '<role>' or '<role> repository-only'`. `<line>` is the line without its `#` comment, stripped.
 
 **What enforces "never project-wide":** `_foreign_role_list` (`:1187-1208`), in the engine, at plan time. An entry's `roles` are checked against the first set, its `resource_roles` against the second. `_declared_foreign_members` runs that check in dry-run, apply and prune, before any write of this step. **IAM does not enforce it:** the config root's `grantable-roles.txt` may list the writer for a project's own accounts, and then the provisioner's IAM condition would accept a project-wide grant. That condition does not cover a repository's policy at all. The engine still asks for the role on both lists.
 
@@ -230,9 +234,37 @@ Added by this spec:
 - `test_foreign_role_file_refuses_an_unknown_word`
 - `test_prune_leaves_a_consumers_undeclared_writer_alone`
 
-`test_engine_foreign_list_is_seeded_with_exactly_image_read` stays green; extend it to pin `foreign_repository_roles()` to exactly the reader and the writer. Account-list stubs must answer in the format the call asks for (the 2026-12-09 RCA on `value(name)`): `value(email)` is still used by `_listed_sa_emails`, so a stub may need both. They are in `tests/_retire_fakes.py`, `tests/test_repo_links.py`, `tests/test_human_managed.py` and `tests/test_sa_orphans.py`; check any other test that runs the audit.
+**Where the new tests go**
 
-**Docs in the same change:** `README.md` (`principals`, `foreign_members`, the new key) `AGENTS.md` (both audits, `foreign_members`) and the header of `bootstrap/foreign-grantable-roles.txt` (item 4).
+| File | Tests |
+|---|---|
+| `tests/test_engine.py` | the three on `principals`, and `test_from_empty_dry_run_runs_every_handler` |
+| `tests/test_sa_orphans.py` | the account audit, the marker, the account list, and the two on `validate()` |
+| `tests/test_secret_audit.py` | the secret audit |
+| `tests/test_foreign_members.py` | the writer and the role file |
+| `tests/test_image_consumers.py` | `test_prune_leaves_a_consumers_undeclared_writer_alone` |
+
+**Existing tests that change**
+- `test_principals_absent_target_sa_fails_loud` (`tests/test_engine.py:1339`) breaks: its config declares `log-reader`, and it expects an exit in a dry-run. Its config drops the `service_accounts` entry, so it covers the undeclared account. The declared case is the new `test_principals_dry_run_would_bind_for_same_config_sa`.
+- `test_engine_foreign_list_is_seeded_with_exactly_image_read` stays green; extend it to pin `foreign_repository_roles()` to exactly the reader and the writer.
+
+**Account-list stubs** must answer in the format the call asks for (the 2026-12-09 RCA on `value(name)`): `value(email)` is still used by `_listed_sa_emails`, so a stub may need both.
+
+| Stub | Change |
+|---|---|
+| `tests/_retire_fakes.py`, `model_gout` | answers JSON when asked for JSON; it has no descriptions today and needs a way to set one |
+| `tests/test_sa_orphans.py`, `test_live_declared_sa_with_unreadable_policy_and_nothing_examined_still_fails` | its list is the plain text `keeper@x\napi-run@x`; give it as JSON, or the run stops at "is not JSON" before "examined 0 service accounts" |
+| `tests/test_repo_links.py` | two stubs: `_with_live_list` (`:78`), also used by `tests/test_service_agents.py`, and the local `reads` at `:430` |
+| `tests/test_human_managed.py:32` | returns the bare email for every list call |
+| `tests/test_wif_prune.py:46`, `tests/test_retired_soft_deleted.py`, `tests/test_stray_roles.py` | none: the first asks for `value(email)` only, the other two use the shared fake |
+
+**Docs in the same change**
+- `README.md`: `principals`, `foreign_members`, the new key, the orphan rule.
+- `AGENTS.md`: both audits, `foreign_members`, and the bullet "One writer per service-account policy" (`:83-92`). It says the project's own automation writes only `<deployable>-deployer` accounts. Add: "With `project.accounts: project-owned` it also makes and writes the `<deployable>-run` accounts; this config declares none of them."
+- The header of `bootstrap/foreign-grantable-roles.txt` (item 4).
+- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run."
+
+**All files of this change:** `engine/providers/gcp.py`, `bootstrap/foreign-grantable-roles.txt`, `README.md`, `AGENTS.md`, `DECISIONS.md` (that one line only), `tests/_retire_fakes.py`, and in `tests/`: `test_engine.py`, `test_sa_orphans.py`, `test_secret_audit.py`, `test_foreign_members.py`, `test_image_consumers.py`, `test_repo_links.py`, `test_human_managed.py`.
 
 **Alternatives rejected.**
 - *Switch the orphan check off in the mode:* a hand-made account would then go unseen.
