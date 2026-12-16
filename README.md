@@ -351,8 +351,10 @@ engine enforces this, IAM does not: the config root's `grantable-roles.txt` may 
 the project's own accounts, and the provisioner's IAM condition does not cover a repository's policy.
 The role must be on both lists. The role can upload and download images and create and **move**
 tags; it has no delete on images, versions, tags or repositories, so deploy by digest. `--prune
-foreign_members` keeps its reach (project-wide roles only): an image consumer's undeclared writer
-binding is left alone. Withdraw a hand-written one with `revoke: true`, then
+foreign_members` keeps its reach (project-wide roles only): the undeclared writer binding of a
+consumer identity that is neither derived nor declared any more is left alone, as before. An identity
+that is derived or declared now loses any repository binding this config does not list, the writer
+included, also as before. A role listed twice in the roles file is refused, naming both lines. Withdraw a hand-written one with `revoke: true`, then
 `--prune foreign_members`.
 
 ### `project.accounts: project-owned` — the project makes its own accounts
@@ -366,16 +368,25 @@ project:
 For a project that lets this engine do the one-time setup only, while its own automation (a
 `repo-admin` account) creates its service accounts, says who may act as them and writes the policy
 of each `<d>-env` secret. Any value but the exact string `project-owned` exits 1 in every mode. In
-the mode, an account with `deployed_by`, or a declared `description` starting `[project-owned]`,
-exits 1 too. Without the key nothing changes.
+the mode, an account with `deployed_by`, a declared `description` starting `[project-owned]` (leading
+white space ignored) or not a string, or a target of `act_as`, `resource_roles.service_accounts` or
+`principals` that this config does not declare (one writer per policy), exits 1 too. A
+`retire: true` entry whose account is live and marked also stops every mode before any write: the
+project has made the name again, so delete the entry. Without the key nothing changes.
 
 - **The orphan rule.** A live account whose description starts with exactly `[project-owned] `
   (one trailing space, case-sensitive) is **marked**. With the mode on, `sa_audit` counts a marked
   account that is neither declared nor excluded as project-made (`✓ project-made (N): a, b; their
   policies are not examined here`); an unmarked one is an ORPHAN. With the mode off, a marked one
   is an ORPHAN with a hint to set the key. Findings warn, and fail only under `--prune`; a
-  project-made account never fails it. This engine does not read who may act as a project-made
-  account: the project's weekly report-only register runs do. The account list is read as
+  project-made account as such never fails it. This engine does not read who may act as a
+  project-made account: the project's weekly report-only register runs do. It does read what such an
+  account HOLDS on the project (the register reads no project-level IAM): one `projects
+  get-iam-policy` read, and every project-level role a project-made account holds, conditional
+  bindings included, is a line `project-made SA <email> holds project role <role>, which no config
+  grants: remove it, or declare the account here`. It warns in a dry-run and an apply and fails
+  `--prune`; nothing is removed. An unreadable policy exits, never "holds none". The summary counts
+  `N project-role finding(s)`. The account list is read as
   `--format=json(email,description)`; `''` or `[]` is an empty list, and anything that is not a
   JSON list of objects with an `email` exits `the live service-account list for <project> is not JSON`.
 - **The secret audit says it was skipped.** Its expected policy comes from `deployed_by`, so with the
@@ -386,7 +397,9 @@ exits 1 too. Without the key nothing changes.
   declared here loses its marker at the next apply: one account has one owner. `image_consumers` derives
   readers from `deployed_by` and `act_as` on `<d>-run` accounts, so in this mode only the consumer's
   Cloud Run agent is derived; any other account that rolls a service there needs its own
-  `foreign_members` line.
+  `foreign_members` line. A derived identity cannot also get a hand-written writer line (the entry
+  exits "drop the hand-written entry"). A writer line deleted without `revoke: true` stays live on
+  the repository while prune prints clean.
 
 ### `image_consumers` — registry readers derived from the consumer's config
 

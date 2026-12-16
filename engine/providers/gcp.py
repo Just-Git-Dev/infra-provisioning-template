@@ -1179,9 +1179,9 @@ def _foreign_role_file():
     (core.ROOT), like principal_grantable_roles(): widening it is a reviewed engine change. A line is
     `<role>` or `<role> repository-only`; anything else exits (DECISIONS 2026-12-16)."""
     path = os.path.join(core.ROOT, "bootstrap", "foreign-grantable-roles.txt")
-    out = []
+    out, seen = [], {}
     with open(path) as fh:
-        for line in fh:
+        for n, line in enumerate(fh, 1):
             line = line.split("#", 1)[0].strip()
             if not line:
                 continue
@@ -1189,7 +1189,12 @@ def _foreign_role_file():
             if len(words) > 2 or (len(words) == 2 and words[1] != "repository-only"):
                 raise SystemExit(f"bootstrap/foreign-grantable-roles.txt: cannot read line "
                                  f"{line!r}; write '<role>' or '<role> repository-only'")
-            out.append((_qualify(words[0]), len(words) == 2))
+            role = _qualify(words[0])
+            if role in seen:    # a bare line and a repository-only line would resolve to project-wide
+                raise SystemExit(f"bootstrap/foreign-grantable-roles.txt: {role} is listed twice "
+                                 f"(lines {seen[role]} and {n})")
+            seen[role] = n
+            out.append((role, len(words) == 2))
     return out
 
 
@@ -2277,15 +2282,7 @@ def _orphan_findings(cfg, project, live):
     known.add(provisioner_identity(cfg, project)[0].split("@")[0])
     for sa in sas:
         known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
-    raw = gout(["iam", "service-accounts", "list", "--format=json(email,description)"], project)
-    try:
-        items = json.loads(raw) if raw.strip() else []     # '' is gout's answer to "Listed 0 items"
-    except ValueError:
-        items = None
-    if not isinstance(items, list) or not all(
-            isinstance(i, dict) and isinstance(i.get("email"), str) for i in items):
-        sys.exit(f"sa_audit: the live service-account list for {project} is not JSON")
-    listed = [(i["email"], i.get("description") or "") for i in items]
+    listed = _account_list(project)
     if not listed and live:
         # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
         # read that silently returned nothing (e.g. 'Listed 0 items'), and "0 orphans" from it
@@ -2312,6 +2309,9 @@ def _orphan_findings(cfg, project, live):
                     f"not examined here")
         else:
             c("skip", "project-made (0)")
+    role_findings = _project_made_roles(project, [n + suffix for n in sorted(made)])
+    for f in role_findings:
+        c("err", f)
     mark = PROJECT_OWNED_MARKER.strip()
     for name in orphans:
         if owned:
@@ -2323,20 +2323,47 @@ def _orphan_findings(cfg, project, live):
         else:
             c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any deployed_by")
     print(f"sa_audit: listed {len(listed)} live service account(s), "
-          + (f"{len(made)} project-made, " if owned else "") + f"{len(orphans)} orphan(s)")
-    return [(f"orphan SA {n} (marked {mark}: set project.accounts: {PROJECT_OWNED} if the project "
+          + (f"{len(made)} project-made, {len(role_findings)} project-role finding(s), "
+             if owned else "") + f"{len(orphans)} orphan(s)")
+    return role_findings + [(f"orphan SA {n} (marked {mark}: set project.accounts: {PROJECT_OWNED} if the project "
              f"makes its own accounts; do not declare it here)" if n in marked_orphans else
              f"orphan SA {n} (declare it, or mark it retire: true)") for n in orphans]
 
 
+def _project_made_roles(project, emails):
+    """Findings for every project-level role a project-made account holds, conditional bindings
+    included. The register reads no project-level IAM, so this engine does. One read of the project
+    policy, and only when there is a project-made account; an unreadable policy is a failure, never
+    "holds none"."""
+    if not emails:
+        return []
+    raw = gout(["projects", "get-iam-policy", project, "--format=json"], project)
+    try:
+        policy = json.loads(raw) if raw.strip() else None
+    except ValueError:
+        policy = None
+    if not isinstance(policy, dict):
+        sys.exit(f"sa_audit: the project policy of {project} could not be read")
+    held = set()
+    for b in policy.get("bindings") or []:
+        for m in b.get("members") or []:
+            if m.startswith("serviceAccount:") and m.split(":", 1)[1] in emails:
+                held.add((m.split(":", 1)[1], str(b.get("role"))))
+    return [f"project-made SA {e} holds project role {r}, which no config grants: remove it, or "
+            f"declare the account here" for e, r in sorted(held)]
+
+
 def _warn_findings(findings, examined, tail):
     orphans = [f for f in findings if f.startswith("orphan SA")]
+    made = [f for f in findings if f.startswith("project-made SA")]
     strays = [f for f in findings if "stray role (provisioner cannot remove" in f]
     for f in findings:
         # orphans and strays carry their own label; only a binding finding is "UNDECLARED"
-        print(f"::warning::sa_audit {'' if f in orphans or f in strays else 'UNDECLARED '}{f}")
-    n = len(findings) - len(orphans) - len(strays)
+        print(f"::warning::sa_audit "
+              f"{'' if f in orphans or f in strays or f in made else 'UNDECLARED '}{f}")
+    n = len(findings) - len(orphans) - len(strays) - len(made)
     print(f"sa_audit: examined {examined} service account(s), {n} undeclared binding(s)"
+          + (f", {len(made)} project-made role(s)" if made else "")
           + (f", {len(orphans)} orphan SA(s), {len(strays)} stray role(s)" if orphans or strays else "")
           + (f" — {tail}" if findings else ""))
 
@@ -2365,7 +2392,8 @@ def audit_service_accounts(cfg, project):
         c("err", "not removed by design — a binding is changed by a human, "
                  "not by the identity that benefits from it")
         other = [f for f in findings
-                 if f.startswith("orphan SA") or "stray role (provisioner cannot remove" in f]
+                 if f.startswith(("orphan SA", "project-made SA"))
+                 or "stray role (provisioner cannot remove" in f]
         bindings = [f for f in findings if f not in other]
         sys.exit("service account audit FAILED" + (", undeclared bindings: " + "; ".join(bindings)
                                                    if bindings else "")
@@ -2682,6 +2710,7 @@ RETIRE_DELETES = {"service_accounts": retire_delete}
 # → cheap reachability check; label(key, target, ctx) → the plan header string.
 def context(target):
     """A gcp target's handler context is just the GCP project id string."""
+    _TARGETS[target["project"]["gcp_id"]] = target
     return target["project"]["gcp_id"]
 
 
@@ -2701,16 +2730,82 @@ def validate(target):
                      f"carries deployed_by. The project writes who may act as its accounts; "
                      f"drop the key.")
     for sa in target.get("service_accounts") or []:
-        if str(sa.get("description") or "").startswith(PROJECT_OWNED_MARKER.strip()):
+        desc = sa.get("description")
+        if desc is not None and not isinstance(desc, str):
+            sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {sa.get('name')!r}: "
+                     f"its description must be a string, got {desc!r}")
+        if (desc or "").lstrip().startswith(PROJECT_OWNED_MARKER.strip()):
             sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {sa.get('name')!r}: "
                      f"its description may not start with '{PROJECT_OWNED_MARKER.strip()}', "
                      f"which marks accounts the project makes")
+    _validate_one_writer(target)
+
+
+def _validate_one_writer(cfg):
+    """In the mode, `act_as`, `resource_roles.service_accounts` and `principals` may only name an
+    account this config declares (not `retire: true`): they write the policy of the target, and the
+    project writes the policy of the accounts it makes (one writer per policy)."""
+    declared = {sa.get("name") for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
+    tail = ("One writer per policy: the project writes the policy of the accounts it makes; "
+            "declare the account here, or drop the line.")
+
+    def check(section, targets):
+        for t in targets:
+            if t not in declared:
+                sys.exit(f"project.accounts is {PROJECT_OWNED}: {section} names service account "
+                         f"{t!r}, which this config does not declare. {tail}")
+    for sa in cfg.get("service_accounts") or []:
+        check(f"service account {sa.get('name')!r} act_as", sa.get("act_as") or [])
+        check(f"service account {sa.get('name')!r} resource_roles.service_accounts",
+              ((sa.get("resource_roles") or {}).get("service_accounts") or {}))
+    for p in cfg.get("principals") or []:
+        p = p or {}
+        check(f"principals ({p.get('member')}) resource_roles.service_accounts",
+              ((p.get("resource_roles") or {}).get("service_accounts") or {}))
+
+
+_TARGETS = {}   # project id -> its target, recorded by context() for preflight() (which gets the id only)
+
+
+def _account_list(project):
+    """[(email, description)] of the project's service accounts; exits on an answer that is not a
+    JSON list of objects with an `email`. `''` (gout's answer to "Listed 0 items") is an empty list."""
+    raw = gout(["iam", "service-accounts", "list", "--format=json(email,description)"], project)
+    try:
+        items = json.loads(raw) if raw.strip() else []
+    except ValueError:
+        items = None
+    if not isinstance(items, list) or not all(
+            isinstance(i, dict) and isinstance(i.get("email"), str) for i in items):
+        sys.exit(f"sa_audit: the live service-account list for {project} is not JSON")
+    return [(i["email"], i.get("description") or "") for i in items]
+
+
+def _refuse_remade_tombstones(cfg, project):
+    """In the mode, a `retire: true` entry whose account is live AND marked means the project has
+    made the name again: prune would remove its login link and act-as line, and --retire would
+    delete it. Stop before any write. No read when the config has no retired entry."""
+    retired = [sa["name"] for sa in cfg.get("service_accounts") or [] if _retired(sa)]
+    if not retired:
+        return
+    marked = {e for e, d in _account_list(project) if d.startswith(PROJECT_OWNED_MARKER)}
+    for name in retired:
+        if sa_email(name, project) in marked:
+            sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {name!r} is retire: "
+                     f"true, but a live account of that name is marked "
+                     f"{PROJECT_OWNED_MARKER.strip()}: the project has made this name again. "
+                     f"Delete the retired entry from the config.")
 
 
 def preflight(project):
     """Reachable + authorized? A NOT_FOUND/permission read returns '' (→ False);
-    a transient/auth error still fails loud inside gout."""
-    return bool(gout(["projects", "describe", project, "--format=value(projectNumber)"], project))
+    a transient/auth error still fails loud inside gout. In the project-owned mode it also stops
+    on a leftover tombstone (the target is the one context() recorded for this project)."""
+    ok = bool(gout(["projects", "describe", project, "--format=value(projectNumber)"], project))
+    target = _TARGETS.get(project)
+    if ok and target and _project_owned(target):
+        _refuse_remade_tombstones(target, project)
+    return ok
 
 
 def label(key, target, project):

@@ -718,9 +718,39 @@ def test_foreign_role_file_refuses_an_unknown_word():
 
 
 def test_derived_foreign_members_still_get_the_project_wide_set_only():
-    """image_consumers derives readers only: it is handed foreign_grantable_roles(), which never
-    holds the writer."""
+    """image_consumers derives readers only. Run the derivation (a consumer config on disk) with the
+    writer on the config root's list too: every derived grant is the reader, made on a repository."""
+    from test_image_consumers import _bound, _muts as muts, _prod_cfg, _run  # lazy: it imports us
+    rec, out, msg = _run("ensure", _prod_cfg(), {BACKEND: []}, allow_extra=WRITER + "\n")
+    assert msg is None, (msg, out)
+    adds = muts(rec, "add-iam-policy-binding")
+    assert adds and _bound(rec), rec.calls
+    assert {a for c in adds for a in c if a.startswith("--role=")} == {f"--role={READER}"}, adds
+    assert all(c[:3] == ["artifacts", "repositories", "add-iam-policy-binding"] for c in adds), adds
     assert WRITER not in P.foreign_grantable_roles()
+
+
+def test_foreign_role_file_refuses_a_duplicate_role():
+    """A role listed once bare and once `repository-only` would resolve to project-wide."""
+    os.makedirs(os.path.join(os.path.dirname(__file__), "..", ".scratch"), exist_ok=True)
+    real = P.core.ROOT
+    try:
+        P.core.ROOT = _role_file("# c\nroles/artifactregistry.writer repository-only\n\n"
+                                 "roles/artifactregistry.reader\nartifactregistry.writer\n")
+        for fn in (P.foreign_grantable_roles, P.foreign_repository_roles):
+            try:
+                fn()
+            except SystemExit as e:
+                assert str(e) == ("bootstrap/foreign-grantable-roles.txt: roles/artifactregistry.writer "
+                                  "is listed twice (lines 2 and 5)"), str(e)
+            else:
+                raise AssertionError(f"{fn.__name__} accepted a duplicate")
+    finally:
+        P.core.ROOT = real
+
+
+def test_the_engines_own_role_file_holds_no_duplicate():
+    assert P.foreign_repository_roles() == {READER, WRITER}
 
 
 if __name__ == "__main__":

@@ -322,6 +322,19 @@ def test_prune_never_touches_a_derived_members_unrelated_project_role():
     assert not core.STRAY, core.STRAY
 
 
+def test_prune_keeps_a_derived_identitys_project_wide_writer():
+    """The project-level prune uses the project-wide list (the reader only): a derived identity's
+    project-wide writer is kept, as in v1.18.0. A prune on the wider repository set would remove it."""
+    writer = "roles/artifactregistry.writer"
+    rec, out, msg = _run("prune", _prod_cfg(), {BACKEND: [(READER, STAGE_AGENT)]},
+                         project_bindings=[(writer, [STAGE_AGENT], None)],
+                         allow_extra=writer + "\n")
+    assert msg is None, (msg, out)
+    assert not _muts(rec, "remove-iam-policy-binding"), rec.calls
+    assert not core.STRAY, core.STRAY
+    assert "kept" in out and writer in out, out
+
+
 def test_consumer_tombstone_binds_nothing_and_prune_withdraws_every_consumer_grant():
     cfg = _prod_cfg(repos=(), extra_entry={"revoke": True})
     del cfg["image_consumers"][0]["repositories"]
