@@ -109,7 +109,15 @@ project:
 
 **The marker.** An account is **marked** when its live description starts with exactly `[project-owned] `, one trailing space included, case-sensitive. The shared register workflows write the same prefix.
 
-**The account audit** (`_orphan_findings`, `:2222-2251`) lists accounts with `--format=json(email,description)` instead of `value(email)`. A missing description counts as empty. Output that is not JSON exits 1: `sa_audit: the live service-account list for <project> is not JSON`. Who is known and who is excluded does not change. The "list came back EMPTY" guard stays, and `[]` counts as empty. For each account that is neither known nor excluded:
+**The account audit** (`_orphan_findings`, `:2222-2251`) lists accounts with `--format=json(email,description)` instead of `value(email)`. A missing description counts as empty. Who is known and who is excluded does not change. The answer is read like this, with the mode on or off:
+
+| Answer | Meaning |
+|---|---|
+| `''` (what `gout` returns for "Listed 0 items", `:47-55`) or `[]` | an empty list, never a parse failure. As today: `listed 0` if no declared account is live, else the "came back EMPTY" exit |
+| a JSON list | the accounts |
+| anything else | exits 1: `sa_audit: the live service-account list for <project> is not JSON` |
+
+For each account that is neither known nor excluded:
 
 | | Marked | Not marked |
 |---|---|---|
@@ -142,18 +150,18 @@ Mode off, marked:
 
 Every orphan finding keeps the prefix `orphan SA`, because the summary and the prune failure sort findings by it (`:2255`, `:2290`).
 
-**Dry-run and apply** print the same lines, and the audit never fails either: it only reads. Under `--prune` an ORPHAN fails the run as today, and a project-made account never does.
+**Dry-run and apply** print the same lines, and a finding never fails either: the audit only reads. Under `--prune` an ORPHAN fails the run as today, and a project-made account never does.
 
-**What the counts mean.** `listed` = every live account of the project, Google's own included. `examined` = declared accounts whose policy was read. `project-made` = marked accounts, recognised by name and description only. This engine does not read who may act as them; the project's register workflows write and report that.
+**What the counts mean.** `listed` = every live account of the project, Google's own included. `examined` = declared accounts whose policy was read. `project-made` = marked accounts, recognised by name and description only. This engine does not read who may act as them. In place of that, the project runs its four register workflows every week in report-only mode: accounts, login links, who may act and deploy, secrets. Each fails on a line the register does not explain. So such a line shows within a week, not at the next run of this engine.
 
 **Known limits.**
-- The `repo-admin` account may edit descriptions, so it could mark a rogue account. The register workflow's own report of marked accounts missing from the register covers that case.
+- The `repo-admin` account may edit descriptions, so it could mark a rogue account. The weekly report of the register's account workflow names every marked account missing from the register.
 - If a marked account is later declared here, the next apply overwrites its description and the marker is gone. One account has one owner.
 - `image_consumers` derives readers from `deployed_by` and `act_as` on `<d>-run` accounts. A consumer in this mode declares none, so only its Cloud Run agent is derived. Any other account that rolls a service there needs its own `foreign_members` line.
 
 ### 3. The secret audit says it was skipped
 
-The expected policy of each `<d>-env` secret comes from `deployed_by` (`:2308-2319`). In the mode there is none, and "examined 0" alone would read like a clean result. With the mode on, the audit makes no gcloud call and prints:
+The expected policy of each `<d>-env` secret comes from `deployed_by` (`:2308-2319`). In the mode there is none, and "examined 0" alone would read like a clean result. The weekly report-only run of the project's secrets workflow takes over this check. With the mode on, the audit makes no gcloud call and prints:
 
 ```
   · skipped, project-owned: the project's own workflow writes and reports each <d>-env policy
@@ -173,6 +181,7 @@ roles/artifactregistry.writer repository-only
 
 - `foreign_grantable_roles()` keeps its name and meaning: roles allowed on the whole project. It leaves `repository-only` lines out, so it still returns only the reader.
 - New `foreign_repository_roles()`: the set above plus the `repository-only` lines.
+- The file's header says its roles are granted "at PROJECT level". Change that to: "Roles a config may grant to ANOTHER project's service account: on the whole project, or, for a line ending `repository-only`, only on a named Artifact Registry repository". Say there too why the writer is listed: a staging pipeline pushes to the one registry.
 - Any other second word, or a third word, exits 1: `bootstrap/foreign-grantable-roles.txt: cannot read line '<line>'; write '<role>' or '<role> repository-only'`.
 
 **What enforces "never project-wide":** `_foreign_role_list` (`:1187-1208`), in the engine, at plan time. An entry's `roles` are checked against the first set, its `resource_roles` against the second. `_declared_foreign_members` runs that check in dry-run, apply and prune, before any write of this step. **IAM does not enforce it:** the config root's `grantable-roles.txt` may list the writer for a project's own accounts, and then the provisioner's IAM condition would accept a project-wide grant. That condition does not cover a repository's policy at all. The engine still asks for the role on both lists.
@@ -215,13 +224,15 @@ Added by this spec:
 - `test_accounts_mode_refuses_any_other_value`
 - `test_project_owned_refuses_deployed_by_and_a_marked_description`
 - `test_marker_needs_the_exact_prefix` (no trailing space, other case, marker mid-text: all ORPHAN)
+- `test_empty_account_list_is_empty_not_bad_json` (`''` and `[]`, mode on and off: `listed 0` when no declared account is live; today's EMPTY exit when one is)
+- `test_unreadable_account_list_exits` (text that is not JSON)
 - `test_project_made_account_does_not_fail_prune`
 - `test_foreign_role_file_refuses_an_unknown_word`
 - `test_prune_leaves_a_consumers_undeclared_writer_alone`
 
-`test_engine_foreign_list_is_seeded_with_exactly_image_read` stays green; extend it to pin `foreign_repository_roles()` to exactly the reader and the writer. Account-list stubs must answer in the format the call asks for (the 2026-12-09 RCA on `value(name)`).
+`test_engine_foreign_list_is_seeded_with_exactly_image_read` stays green; extend it to pin `foreign_repository_roles()` to exactly the reader and the writer. Account-list stubs must answer in the format the call asks for (the 2026-12-09 RCA on `value(name)`): `value(email)` is still used by `_listed_sa_emails`, so a stub may need both. They are in `tests/_retire_fakes.py`, `tests/test_repo_links.py`, `tests/test_human_managed.py` and `tests/test_sa_orphans.py`; check any other test that runs the audit.
 
-**Docs in the same change:** `README.md` (`principals`, `foreign_members`, the new key) and `AGENTS.md` (both audits, `foreign_members`).
+**Docs in the same change:** `README.md` (`principals`, `foreign_members`, the new key) `AGENTS.md` (both audits, `foreign_members`) and the header of `bootstrap/foreign-grantable-roles.txt` (item 4).
 
 **Alternatives rejected.**
 - *Switch the orphan check off in the mode:* a hand-made account would then go unseen.
