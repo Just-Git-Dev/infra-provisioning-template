@@ -329,7 +329,7 @@ import provision  # noqa: E402  (engine/ is on sys.path via _retire_fakes)
 
 MADE_EMAIL = f"api-run@{PROJECT}.iam.gserviceaccount.com"
 ROLE_LINE = (f"project-made SA {MADE_EMAIL} holds project role roles/editor, which no config "
-             f"grants: remove it, or declare the account here")
+             f"grants: remove it; a project-made account may hold no project role")
 
 
 def _with_policy(base, policy, calls=None):
@@ -396,8 +396,8 @@ def test_mode_refuses_a_target_that_this_config_does_not_declare():
     decl = [{"name": "pubsub-push"}, {"name": "ci", "act_as": ["pubsub-push"]}]
     _, exc, _ = call(P.validate, {"project": own, "service_accounts": decl})
     assert exc is None, exc
-    tail = ("One writer per policy: the project writes the policy of the accounts it makes; declare "
-            "the account here, or drop the line.")
+    tail = ("One writer per policy: the project writes the policy of the accounts it makes; drop "
+            "the line, or declare the account here.")
     _refuse({"project": own, "service_accounts": [{"name": "ci", "act_as": ["api-run"]}]},
             "project.accounts is project-owned: service account 'ci' act_as names service account "
             "'api-run', which this config does not declare. " + tail)
@@ -469,6 +469,228 @@ def test_declared_or_retired_wins_over_the_marker():
     assert exc is None, (exc, out)
     assert "project-made (0)" in out and "ORPHAN" not in out, out
     assert ", 0 project-made, 0 project-role finding(s), 0 orphan(s)" in out, out
+
+
+# ── second review 2026-12-17 (round 3) ───────────────────────────────────────────────────────────
+TOMBSTONE_WANT = ("project.accounts is project-owned: service account 'api-run' is retire: true, but a "
+                  "live account of that name is marked [project-owned]: the project has made this name "
+                  "again. Delete the retired entry from the config.")
+SET_MEMBER = "principalSet://cloudresourcemanager.googleapis.com/projects/123/type/ServiceAccount"
+MADE_TAIL = "which no config grants: remove it; a project-made account may hold no project role"
+
+
+def _made_policy(bindings, *marked):
+    """An owned config, project-made accounts `marked`, and a project policy of `bindings`."""
+    config_root()
+    base = model_gout(live=["keeper", *marked], descriptions={n: MARK + "x" for n in marked},
+                      extra_listed=EXCLUDED)
+    return _with_policy(base, json.dumps({"bindings": bindings}))
+
+
+def test_empty_account_list_does_not_hide_a_live_marked_tombstone():
+    # S1: `service-accounts list` answered '' (exit 0): that is no evidence, so each retired account
+    # is read with describe. Marked and live: every mode stops, and nothing is written or deleted.
+    for kw in ({}, {"apply": True}, {"prune": True, "apply": True}, {"retire": True, "apply": True}):
+        _tombstone_cfg()
+        rec = install(model_gout(live=["api-run"], descriptions={"api-run": MARK + "x"}, list_returns=""))
+        out, exc, _ = call(provision.run, "k", **kw)
+        assert exc is not None and str(exc.code) == TOMBSTONE_WANT, (kw, exc, out)
+        assert rec.calls == [], (kw, rec.calls)
+    # controls: live but unmarked, or not found at all, is the ordinary flow
+    for live in (["api-run"], []):
+        _tombstone_cfg()
+        install(model_gout(live=live, list_returns=""))
+        out, exc, _ = call(provision.run, "k")
+        assert "made this name again" not in (out + str(getattr(exc, "code", ""))), (live, exc, out)
+
+
+def test_project_policy_shapes_that_are_not_a_policy_are_unreadable():
+    config_root()
+    base = model_gout(live=["keeper", "api-run"], descriptions={"api-run": MARK + "x"}, extra_listed=EXCLUDED)
+    for bad in ("{}", '{"bindings": null}', '{"bindings": {}}', '{"bindings": []}', '{"error": {"code": 403}}',
+                '{"bindings": [null]}', '{"bindings": ["x"]}', '{"bindings": [{"role": "r", "members": "m"}]}',
+                '{"bindings": [{"role": "r", "members": [1]}]}', "null", '"x"'):
+        install(_with_policy(base, bad))
+        out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+        assert exc is not None and str(exc.code) == "sa_audit: the project policy of p could not be read", (bad, exc, out)
+    # control: a binding without members is a readable policy
+    install(_with_policy(base, '{"bindings": [{"role": "roles/viewer"}]}'))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None and "0 project-role finding(s)" in out, (exc, out)
+
+
+def test_account_set_holding_a_project_role_is_a_finding():
+    gout = _made_policy([
+        {"role": "roles/editor", "members": [SET_MEMBER]},
+        {"role": "roles/viewer", "members": ["group:devs@example.com", "user:a@example.com"]}], "api-run")
+    install(gout)
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None, (exc, out)
+    line = f"project-made SA {SET_MEMBER} holds project role roles/editor, {MADE_TAIL}"
+    assert f"  ✗ {line}" in out.splitlines() and f"::warning::sa_audit {line}" in out, out
+    assert ", 1 project-made, 1 project-role finding(s), 0 orphan(s)" in out, out   # group: is a stated limit
+    install(gout)
+    out, exc, _ = call(P.audit_service_accounts, OWNED, PROJECT)
+    assert exc is not None and line in str(exc.code), (exc, out)
+    # no project-made account: no read, no finding
+    gout = _made_policy([{"role": "roles/editor", "members": [SET_MEMBER]}])
+    install(gout)
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None and "principalSet" not in out, (exc, out)
+
+
+def test_role_finding_text_does_not_tell_the_operator_to_declare_the_account():
+    install(_made_policy([{"role": "roles/editor", "members": [f"serviceAccount:{MADE_EMAIL}"]}], "api-run"))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None, (exc, out)
+    assert f"  ✗ project-made SA {MADE_EMAIL} holds project role roles/editor, {MADE_TAIL}" in out.splitlines(), out
+    assert "declare" not in out.split("holds project role")[1], out
+    # the one-writer message puts "drop the line" first
+    _, exc, _ = call(P.validate, {"project": {"accounts": "project-owned"},
+                                  "service_accounts": [{"name": "ci", "act_as": ["ghost"]}]})
+    assert str(exc.code).endswith("drop the line, or declare the account here."), exc.code
+
+
+def test_a_project_role_shared_with_another_member_is_found():
+    # the made account is the SECOND and THIRD member of its bindings, with an unrelated member before it
+    install(_made_policy([
+        {"role": "roles/editor", "members": ["user:a@example.com", f"serviceAccount:{MADE_EMAIL}"]},
+        {"role": "roles/viewer", "members": ["user:a@example.com", "group:g@example.com", f"serviceAccount:{MADE_EMAIL}"]}],
+        "api-run"))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None, (exc, out)
+    assert f"project-made SA {MADE_EMAIL} holds project role roles/editor," in out, out
+    assert f"project-made SA {MADE_EMAIL} holds project role roles/viewer," in out, out
+    assert ", 1 project-made, 2 project-role finding(s), 0 orphan(s)" in out, out
+
+
+def test_another_projects_account_of_the_same_name_is_not_reported():
+    install(_made_policy([{"role": "roles/editor", "members": [
+        "serviceAccount:api-run@other.iam.gserviceaccount.com"]}], "api-run"))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None, (exc, out)
+    assert "holds project role" not in out and ", 1 project-made, 0 project-role finding(s), 0 orphan(s)" in out, out
+
+
+def test_audit_summary_and_prune_failure_count_role_findings_apart():
+    role = f"project-made SA {MADE_EMAIL} holds project role roles/editor, {MADE_TAIL}"
+    gout = _made_policy([{"role": "roles/editor", "members": [f"serviceAccount:{MADE_EMAIL}"]}], "api-run")
+    install(gout)
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None, (exc, out)
+    assert ("sa_audit: examined 1 service account(s), 0 undeclared binding(s), 1 project-made role(s)"
+            " — a human reviews them; `--prune` fails on them") in out.splitlines(), out
+    install(gout)
+    out, exc, _ = call(P.audit_service_accounts, OWNED, PROJECT)
+    assert exc is not None and str(exc.code) == f"service account audit FAILED: {role}", (exc, out)
+
+
+def test_one_writer_check_covers_every_account():
+    own = {"accounts": "project-owned"}
+    ok = [{"name": "a"}, {"name": "b"}]
+    _refuse({"project": own, "service_accounts": ok + [{"name": "c", "act_as": ["ghost"]}]},
+            "service account 'c' act_as names service account 'ghost'")
+    _refuse({"project": own, "service_accounts": ok + [
+        {"name": "c", "resource_roles": {"service_accounts": {"ghost": ["x"]}}}]},
+            "service account 'c' resource_roles.service_accounts names service account 'ghost'")
+    _refuse({"project": own, "service_accounts": ok,
+             "principals": [{"member": "user:a@example.com", "resource_roles": {"service_accounts": {"a": ["x"]}}},
+                            {"member": "user:b@example.com", "resource_roles": {"service_accounts": {"ghost": ["x"]}}}]},
+            "principals (user:b@example.com) resource_roles.service_accounts names service account 'ghost'")
+
+
+def test_every_retired_entry_is_checked_for_a_marked_account():
+    # the unmarked tombstone is first, the marked one second; and the reverse order
+    for order in (("old-bot", "api-run"), ("api-run", "old-bot")):
+        config_root(cfg={"project": {"gcp_id": PROJECT, "github_org": "o", "accounts": "project-owned"},
+                         "service_accounts": [{"name": n, "retire": True} for n in order]}, key="k")
+        rec = install(model_gout(live=["old-bot", "api-run"], descriptions={"api-run": MARK + "x"}))
+        out, exc, _ = call(provision.run, "k", retire=True, apply=True)
+        assert exc is not None and str(exc.code) == TOMBSTONE_WANT, (order, exc, out)
+        assert rec.calls == [], rec.calls
+
+
+def test_tombstone_stop_needs_the_mode():
+    # a live, marked tombstone with the key absent is today's (v1.18.0) flow: no stop, no list read
+    # that asks for descriptions
+    config_root(cfg={"service_accounts": [{"name": "api-run", "retire": True}]}, key="k")
+    calls = []
+    install(_with_policy(model_gout(live=["api-run"], descriptions={"api-run": MARK + "x"}), "", calls))
+    out, exc, _ = call(provision.run, "k", only="service_accounts")
+    assert exc is None, (exc, out)
+    assert "made this name again" not in out, out
+    assert not any("--format=json(email,description)" in a for a in calls), calls
+    assert "retire: true" in out, out
+
+
+def test_tombstone_check_reads_no_list_without_a_retired_entry():
+    config_root()
+    calls = []
+    install(_with_policy(model_gout(live=["keeper"], extra_listed=EXCLUDED), "", calls))
+    P.context({"project": {"gcp_id": PROJECT, "accounts": "project-owned"}, "service_accounts": [{"name": "keeper"}]})
+    assert P.preflight(PROJECT) is True
+    assert not any(a[:3] == ["iam", "service-accounts", "list"] for a in calls), calls
+    # control: with a retired entry the list is read
+    calls.clear()
+    P.context({"project": {"gcp_id": PROJECT, "accounts": "project-owned"},
+               "service_accounts": [{"name": "old-bot", "retire": True}]})
+    assert P.preflight(PROJECT) is True
+    assert any(a[:3] == ["iam", "service-accounts", "list"] for a in calls), calls
+
+
+def test_mode_refuses_an_env_secret_and_a_section_that_is_not_a_mapping():
+    own = {"accounts": "project-owned"}
+    tail = ("The project writes the policy of each <d>-env secret (one writer per policy); drop the line.")
+    _refuse({"project": own, "service_accounts": [
+        {"name": "ci"}, {"name": "k", "resource_roles": {"secrets": {"api-env": ["roles/secretmanager.secretAccessor"]}}}]},
+            "project.accounts is project-owned: service account 'k' resource_roles.secrets names secret "
+            "'api-env'. " + tail)
+    # another secret is not the project's
+    _, exc, _ = call(P.validate, {"project": own, "service_accounts": [
+        {"name": "k", "resource_roles": {"secrets": {"shared-key": ["roles/secretmanager.secretAccessor"]}}}]})
+    assert exc is None, exc
+    # without the mode nothing changes
+    _, exc, _ = call(P.validate, {"service_accounts": [
+        {"name": "k", "resource_roles": {"secrets": {"api-env": ["roles/secretmanager.secretAccessor"]}}}]})
+    assert exc is None, exc
+    pre = "project.accounts is project-owned: "
+    _refuse({"project": own, "service_accounts": [{"name": "k", "resource_roles": ["x"]}]},
+            pre + "service account 'k' resource_roles must be a mapping, got ['x']")
+    _refuse({"project": own, "service_accounts": [{"name": "k", "resource_roles": {"service_accounts": ["x"]}}]},
+            pre + "service account 'k' resource_roles.service_accounts must be a mapping, got ['x']")
+    _refuse({"project": own, "service_accounts": [{"name": "k", "resource_roles": {"secrets": ["x"]}}]},
+            pre + "service account 'k' resource_roles.secrets must be a mapping, got ['x']")
+    _refuse({"project": own, "service_accounts": [{"name": "k"}],
+             "principals": [{"member": "user:a@example.com", "resource_roles": ["x"]}]},
+            pre + "principals (user:a@example.com) resource_roles must be a mapping, got ['x']")
+    _refuse({"project": own, "service_accounts": [{"name": "k"}],
+             "principals": [{"member": "user:a@example.com", "resource_roles": {"service_accounts": ["x"]}}]},
+            pre + "principals (user:a@example.com) resource_roles.service_accounts must be a mapping, got ['x']")
+
+
+def test_accounts_key_beside_targets_is_refused():
+    want = ("project.accounts is set at the top of a config with targets:, where it is not read. "
+            "Set it under project: of each target.")
+
+    def no_gcloud(args, project=None, check=True):
+        raise AssertionError(f"gcloud was called: {args!r}")
+    target = {"kind": "gcp", "project": {"gcp_id": PROJECT, "github_org": "o"},
+              "service_accounts": [{"name": "api-run", "retire": True}]}
+    for kw in ({}, {"apply": True}, {"prune": True}, {"retire": True, "apply": True}, {"only": "wif"}):
+        config_root(cfg={"project": {"gcp_id": PROJECT, "github_org": "o", "accounts": "project-owned"},
+                         "targets": [target]}, key="k")
+        install(no_gcloud)
+        out, exc, _ = call(provision.run, "k", **kw)
+        assert exc is not None and str(exc.code) == want, (kw, exc, out)
+    # control: the key under the target is read as ever; the top-level project without it is fine
+    config_root(cfg={"targets": [{**target, "project": {**target["project"], "accounts": "project-owned"}}]}, key="k")
+    install(model_gout(live=["api-run"], descriptions={"api-run": MARK + "x"}))
+    out, exc, _ = call(provision.run, "k")
+    assert str(getattr(exc, "code", "")) == TOMBSTONE_WANT, (exc, out)
+    config_root(cfg={"targets": [target]}, key="k")
+    install(model_gout(live=["api-run"]))
+    out, exc, _ = call(provision.run, "k", only="wif")
+    assert want not in (out + str(getattr(exc, "code", ""))), (exc, out)
 
 
 if __name__ == "__main__":

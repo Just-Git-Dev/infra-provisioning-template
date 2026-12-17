@@ -2330,11 +2330,17 @@ def _orphan_findings(cfg, project, live):
              f"orphan SA {n} (declare it, or mark it retire: true)") for n in orphans]
 
 
+# Every service account of one project, as an allow-policy member (Google's documented form).
+_SA_SET = re.compile(r"principalSet://cloudresourcemanager\.googleapis\.com/projects/[^/]+/type/ServiceAccount")
+
+
 def _project_made_roles(project, emails):
     """Findings for every project-level role a project-made account holds, conditional bindings
-    included. The register reads no project-level IAM, so this engine does. One read of the project
-    policy, and only when there is a project-made account; an unreadable policy is a failure, never
-    "holds none"."""
+    included, and a role given to the set of all service accounts of a project (principalSet ...
+    /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
+    the project policy, and only when there is a project-made account; an unreadable policy is a
+    failure, never "holds none". Roles through a group, at folder or organization level or on a
+    resource are not read (a stated limit)."""
     if not emails:
         return []
     raw = gout(["projects", "get-iam-policy", project, "--format=json"], project)
@@ -2342,15 +2348,23 @@ def _project_made_roles(project, emails):
         policy = json.loads(raw) if raw.strip() else None
     except ValueError:
         policy = None
-    if not isinstance(policy, dict):
+    bindings = policy.get("bindings") if isinstance(policy, dict) else None
+    # A project always has a binding: `{}`, `{"bindings": null}` or an error object is a read that
+    # returned nothing, not a project that grants nothing.
+    if not (isinstance(bindings, list) and bindings and all(
+            isinstance(b, dict) and (b.get("members") is None or (
+                isinstance(b["members"], list) and all(isinstance(m, str) for m in b["members"])))
+            for b in bindings)):
         sys.exit(f"sa_audit: the project policy of {project} could not be read")
     held = set()
-    for b in policy.get("bindings") or []:
+    for b in bindings:
         for m in b.get("members") or []:
             if m.startswith("serviceAccount:") and m.split(":", 1)[1] in emails:
                 held.add((m.split(":", 1)[1], str(b.get("role"))))
-    return [f"project-made SA {e} holds project role {r}, which no config grants: remove it, or "
-            f"declare the account here" for e, r in sorted(held)]
+            elif _SA_SET.fullmatch(m):
+                held.add((m, str(b.get("role"))))
+    return [f"project-made SA {e} holds project role {r}, which no config grants: remove it; a "
+            f"project-made account may hold no project role" for e, r in sorted(held)]
 
 
 def _warn_findings(findings, examined, tail):
@@ -2747,7 +2761,12 @@ def _validate_one_writer(cfg):
     project writes the policy of the accounts it makes (one writer per policy)."""
     declared = {sa.get("name") for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
     tail = ("One writer per policy: the project writes the policy of the accounts it makes; "
-            "declare the account here, or drop the line.")
+            "drop the line, or declare the account here.")
+
+    def mapping(section, value):
+        if value is not None and not isinstance(value, dict):
+            sys.exit(f"project.accounts is {PROJECT_OWNED}: {section} must be a mapping, got {value!r}")
+        return value or {}
 
     def check(section, targets):
         for t in targets:
@@ -2755,13 +2774,24 @@ def _validate_one_writer(cfg):
                 sys.exit(f"project.accounts is {PROJECT_OWNED}: {section} names service account "
                          f"{t!r}, which this config does not declare. {tail}")
     for sa in cfg.get("service_accounts") or []:
-        check(f"service account {sa.get('name')!r} act_as", sa.get("act_as") or [])
-        check(f"service account {sa.get('name')!r} resource_roles.service_accounts",
-              ((sa.get("resource_roles") or {}).get("service_accounts") or {}))
+        who = f"service account {sa.get('name')!r}"
+        check(f"{who} act_as", sa.get("act_as") or [])
+        rr = mapping(f"{who} resource_roles", sa.get("resource_roles"))
+        check(f"{who} resource_roles.service_accounts",
+              mapping(f"{who} resource_roles.service_accounts", rr.get("service_accounts")))
+        mapping(f"{who} resource_roles.secrets", rr.get("secrets"))
     for p in cfg.get("principals") or []:
         p = p or {}
-        check(f"principals ({p.get('member')}) resource_roles.service_accounts",
-              ((p.get("resource_roles") or {}).get("service_accounts") or {}))
+        who = f"principals ({p.get('member')})"
+        rr = mapping(f"{who} resource_roles", p.get("resource_roles"))
+        check(f"{who} resource_roles.service_accounts",
+              mapping(f"{who} resource_roles.service_accounts", rr.get("service_accounts")))
+    for sa in cfg.get("service_accounts") or []:
+        for secret in (sa.get("resource_roles") or {}).get("secrets") or {}:
+            if str(secret).endswith("-env"):
+                sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {sa.get('name')!r} "
+                         f"resource_roles.secrets names secret {secret!r}. The project writes the "
+                         f"policy of each <d>-env secret (one writer per policy); drop the line.")
 
 
 _TARGETS = {}   # project id -> its target, recorded by context() for preflight() (which gets the id only)
@@ -2784,11 +2814,21 @@ def _account_list(project):
 def _refuse_remade_tombstones(cfg, project):
     """In the mode, a `retire: true` entry whose account is live AND marked means the project has
     made the name again: prune would remove its login link and act-as line, and --retire would
-    delete it. Stop before any write. No read when the config has no retired entry."""
+    delete it. Stop before any write of this target. No read when the config has no retired entry."""
     retired = [sa["name"] for sa in cfg.get("service_accounts") or [] if _retired(sa)]
     if not retired:
         return
-    marked = {e for e, d in _account_list(project) if d.startswith(PROJECT_OWNED_MARKER)}
+    listed = _account_list(project)
+    if listed:
+        marked = {e for e, d in listed if d.startswith(PROJECT_OWNED_MARKER)}
+    else:
+        # An empty list is no evidence (see _retired_and_unlisted): read each retired account itself.
+        marked = set()
+        for name in retired:
+            live = gout(["iam", "service-accounts", "describe", sa_email(name, project),
+                         "--format=value(displayName,description)"], project)
+            if live.partition("\t")[2].startswith(PROJECT_OWNED_MARKER):
+                marked.add(sa_email(name, project))
     for name in retired:
         if sa_email(name, project) in marked:
             sys.exit(f"project.accounts is {PROJECT_OWNED}: service account {name!r} is retire: "

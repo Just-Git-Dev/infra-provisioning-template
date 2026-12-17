@@ -371,8 +371,14 @@ of each `<d>-env` secret. Any value but the exact string `project-owned` exits 1
 the mode, an account with `deployed_by`, a declared `description` starting `[project-owned]` (leading
 white space ignored) or not a string, or a target of `act_as`, `resource_roles.service_accounts` or
 `principals` that this config does not declare (one writer per policy), exits 1 too. A
-`retire: true` entry whose account is live and marked also stops every mode before any write: the
-project has made the name again, so delete the entry. Without the key nothing changes.
+`retire: true` entry whose account is live and marked also stops every mode before any write of
+that target (with several `targets:`, a target before it has already written): the project has
+made the name again, so delete the entry. When the account list comes back empty, each retired
+account is read on its own, so an empty answer does not hide a live marked account. Under
+`resource_roles.secrets` a declared account may not name a secret ending `-env` (the project writes
+those policies), and `resource_roles` must be a mapping. A config with `targets:` may not set
+`project.accounts` at its top, where it is not read: set it under `project:` of each target.
+Without the key nothing changes.
 
 - **The orphan rule.** A live account whose description starts with exactly `[project-owned] `
   (one trailing space, case-sensitive) is **marked**. With the mode on, `sa_audit` counts a marked
@@ -384,8 +390,12 @@ project has made the name again, so delete the entry. Without the key nothing ch
   account HOLDS on the project (the register reads no project-level IAM): one `projects
   get-iam-policy` read, and every project-level role a project-made account holds, conditional
   bindings included, is a line `project-made SA <email> holds project role <role>, which no config
-  grants: remove it, or declare the account here`. It warns in a dry-run and an apply and fails
-  `--prune`; nothing is removed. An unreadable policy exits, never "holds none". The summary counts
+  grants: remove it; a project-made account may hold no project role`. A role given to the set of
+  all service accounts of a project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`)
+  is a line with that member in place of the email. It warns in a dry-run and an apply and fails
+  `--prune`; nothing is removed. An unreadable policy (not JSON, no `bindings` list) exits, never
+  "holds none". Roles given through a group, at folder or organization level, or on a resource are
+  not read. The summary counts
   `N project-role finding(s)`. The account list is read as
   `--format=json(email,description)`; `''` or `[]` is an empty list, and anything that is not a
   JSON list of objects with an `email` exits `the live service-account list for <project> is not JSON`.

@@ -58,12 +58,17 @@ def model_gout(live=(), roles=None, extra_listed=(), list_returns=None, projects
                                for n in live_p] + [{"email": e, "description": ""}
                                                    for e in extra_listed])
         if args[:2] == ["iam", "service-accounts"] and args[2] == "describe":
-            return "x\t" + P._described("") if args[3] in by_email else ""
+            if args[3] not in by_email:
+                return ""
+            n = by_email[args[3]]
+            return "x\t" + ((descriptions or {})[n] if n in (descriptions or {}) else P._described(""))
         if args[:2] == ["iam", "service-accounts"] and args[2] == "get-iam-policy":
             return json.dumps({"bindings": []}) if args[3] in by_email else ""
         if args[:2] == ["projects", "get-iam-policy"] and "--format=json" in args:
-            return json.dumps({"bindings": [{"role": r, "members": [f"serviceAccount:{em}"]}
-                                            for em, n in by_email.items() for r in roles_p.get(n, [])]})
+            # a real project always has a binding (an owner), so an empty `bindings` is not modelled
+            return json.dumps({"bindings": [{"role": "roles/owner", "members": ["user:owner@example.com"]}]
+                               + [{"role": r, "members": [f"serviceAccount:{em}"]}
+                                  for em, n in by_email.items() for r in roles_p.get(n, [])]})
         if args[:2] == ["projects", "get-iam-policy"]:
             for em, n in by_email.items():
                 if f"bindings.members=serviceAccount:{em}" in j:

@@ -94,7 +94,12 @@ which pins a **full commit SHA**, not `@v1`.
   `<deployable>-run` accounts; this config declares none of them. `sa_audit` then counts a live
   account whose description starts `[project-owned] ` (`PROJECT_OWNED_MARKER`) as project-made, not
   an orphan, and does not read its policy; without the key such an account is an orphan with a hint.
-  The mode refuses `deployed_by` and a declared `[project-owned]` description (`validate()`).
+  The mode refuses `deployed_by`, a declared `[project-owned]` description, an `act_as` /
+  `resource_roles.service_accounts` / `principals` target this config does not declare, and an `-env`
+  secret under `resource_roles.secrets` (`validate()`); one writer per policy. `sa_audit` also reports a
+  project role held by a project-made account (one `projects get-iam-policy` read; an unreadable policy
+  exits), and a live marked account under a `retire: true` entry stops every mode in `preflight`, even
+  when the account list comes back empty. `project.accounts` beside `targets:` at the top is refused.
 - **`secret_audit` is detect-only** (owner ruling 24). For each `<d>-run` that names
   `deployed_by: [<d>-deployer]`, it reads the policy of secret `<d>-env` and flags anything but
   `<d>-run` → `secretAccessor` and `<d>-deployer` → `secretAccessor` + `secretVersionManager` +
