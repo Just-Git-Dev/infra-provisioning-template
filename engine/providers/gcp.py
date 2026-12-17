@@ -139,7 +139,7 @@ def _describe_created(args, email):
 # ── a missing service account answers NOT_FOUND or PERMISSION_DENIED, at random ──────────────────
 # Measured live 2026-12-17 (read-only, as project Owner): `describe` / `get-iam-policy` of an account
 # that does not exist, never created or deleted, say NOT_FOUND about half the time and PERMISSION_DENIED
-# "(or it may not exist)" the rest; a live account always answers correctly, and `list` is steady. So a
+# "(or it may not exist)" the rest; a live account answered correctly in all 14 reads, and `list` was steady. So a
 # denied read of ONE service account is settled by the project's account list (README, "A missing
 # service account ..."). `gout` and `_ABSENT_MARKERS` are unchanged: PERMISSION_DENIED is never a
 # general "absent" text, and a denied read of anything that is not a service account stays a hard stop.
@@ -166,9 +166,12 @@ def sa_gout(args, project=None):
       list empty (exit 0, nothing) -> no evidence: ask the same read again, at most 10 reads in all,
         NOT_FOUND = missing, a good answer is used, all denied = exit with the original error;
       list unreadable -> exit showing both errors.
-    An account created in THIS run is never read as missing on a denied answer (its propagation lag
-    would drop a check or create it twice): it is asked again on the bind-retry schedule and, still
-    denied, the run exits with the original error. Any other error is a hard stop, as in gout."""
+    An account created in THIS run is never read as missing on a DENIED answer (its propagation lag
+    would drop a check or create it twice): the list is not used for it; the read is asked again on the
+    bind-retry schedule (up to 90 s of waiting) and the first answer that is not denied is used, a
+    NOT_FOUND included, which reads as missing exactly as it did before (the callers that wait for a
+    new account, `_describe_created` and the bind retry, add their own waits, so the total can be longer).
+    Still denied after the schedule: exit with the original error. Any other error is a hard stop."""
     em = _single_sa(args)
     try:
         return gout(args, project)
@@ -188,7 +191,7 @@ def sa_gout(args, project=None):
         raise denied
     home = em.rpartition("@")[2][:-len(_SA_DOMAIN)]     # the project the account lives in
     try:
-        listed = _listed_sa_emails(home)                 # read fresh: never kept from before a create
+        listed = _listed_sa_emails(home, strict=True)    # read fresh: never kept from before a create
     except SystemExit as le:
         sys.exit(f"{denied.code}\n\nand the service-account list of {home} could not be read to "
                  f"settle it:\n{le.code}")
@@ -208,7 +211,8 @@ def sa_gout(args, project=None):
 def _waited_note(email):
     """Suffix for the 'does not exist' exit after a describe that was retried, so the message is not
     mistaken for an instant failure."""
-    return f" (waited {sum(_BACKOFF)} s for {email} to appear: it was created this run)" if email in _CREATED else ""
+    return (f" (waited at least {sum(_BACKOFF)} s for {email} to appear: it was created this run)"
+            if email in _CREATED else "")
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -418,7 +422,7 @@ def _retired(sa):
     return sa.get("retire") is True
 
 
-def _listed_sa_emails(project):
+def _listed_sa_emails(project, strict=False):
     """Emails `iam service-accounts list` returns for the project (fail-loud read).
 
     A `retire: true` SA that is NOT listed is deleted: callers report or skip it and never read it.
@@ -427,9 +431,16 @@ def _listed_sa_emails(project):
     (soft-deleted, 30-day window) SA does it, and so does one that was NEVER created (measured
     2026-12-17). PERMISSION_DENIED is deliberately not an absent marker (DECISIONS 2026-12-08);
     `sa_gout` settles a denied read of one SA with this list. A retired SA that is not listed is
-    skipped without a read (`_retired_and_unlisted`)."""
-    return {e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
-                            project).splitlines() if e}
+    skipped without a read (`_retired_and_unlisted`).
+
+    `strict=True` (used by `sa_gout`): no failure of the list call reads as an empty list, whatever its
+    text (a NOT_FOUND from `list` is not "no accounts"); only exit 0 with nothing printed is empty."""
+    args = ["iam", "service-accounts", "list", "--format=value(email)"]
+    if strict:
+        out = core.read(lambda: gcloud(args, project=project, check=True).stdout, (), label=" ".join(args))
+    else:
+        out = gout(args, project)
+    return {e for e in out.splitlines() if e}
 
 
 def _retired_and_unlisted(sa, project, listed):

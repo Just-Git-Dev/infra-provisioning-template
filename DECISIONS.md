@@ -57,9 +57,13 @@ the alternatives were. Newest first.
 
 **Symptom.** The first dry-run of a new project stopped partway with `PERMISSION_DENIED ... (or it may not exist)` on an account it was about to create.
 
-**Root cause.** For an account that does not exist, `describe` and `get-iam-policy` answer NOT_FOUND or PERMISSION_DENIED at random, about half each, for the project Owner too (measured 2026-12-17, read-only). The entry of 2026-12-08 said a never-created account always gives NOT_FOUND: that was wrong. A live account answered correctly every time, and `service-accounts list` was steady. The engine stops on a denied read, so a run with several new accounts almost never finished.
+**Root cause.** For an account that does not exist, `describe` and `get-iam-policy` answer NOT_FOUND or PERMISSION_DENIED at random, about half each, for the project Owner too (measured 2026-12-17, read-only). The entry of 2026-12-08 said a never-created account always gives NOT_FOUND: that was wrong. A live account answered correctly in all 14 reads measured, and `service-accounts list` was steady. The engine stops on a denied read, so a run with several new accounts almost never finished.
 
-**Decision.** A denied read of ONE service account is settled by the account list of its project (`sa_gout`; the rule is in the README). In the list: a real permission fault, stop. Not in a list that holds others: missing. An empty list is no evidence, so the read is asked again, 10 times at most. An account created in this run is never read as missing on a denied answer.
+**Decision.** A denied read of ONE service account is settled by the account list of its project (`sa_gout`; the rule is in the README). In the list: a real permission fault, stop. Not in a list that holds others: missing. An empty list is no evidence, so the read is asked again, 10 times at most. An account created in this run is never read as missing on a DENIED answer: the list is not used for it, the read is asked again on the bind-retry schedule (90 s), and the first answer that is not denied is used. A NOT_FOUND among them reads as missing, as it did before; `_describe_created` and the bind retry add their own waits, so the total can be longer than 90 s. We chose to correct the text rather than make the code ignore NOT_FOUND for created accounts, because those two places already own that wait.
+
+**This reverses the 2026-12-08 rule** that a declared account that vanishes stays fail-loud (and the same sentence in the v1.19.0 spec and the correction of 2026-12-17, now marked superseded). A declared, not-retired account that is gone and whose read is denied used to stop `--prune` and `sa_audit`; it now reads as missing. Effect: the audit and prune print `no readable policy (SA absent?)` and go on, as they already did when the answer was NOT_FOUND, and a dry-run shows `would create`. The audit does not turn it into a finding in this release (owner ruling); that choice is in `TODO.md`. Measured by the reviewer, 60 stubbed runs each with one declared account deleted by hand: `--prune --only sa_audit` stopped 42 of 60 before and 0 of 60 now. The next apply makes the account again, as a new identity with none of the old roles.
+
+**Known limit.** On an empty list, ten denied answers in a row stop a good run (about 6 of 400 stubbed dry-runs at 29 reads each); a re-run clears it. A list call that fails with NOT_FOUND is not an empty list: the run stops showing both errors.
 
 **Alternative rejected.** PERMISSION_DENIED as a general "absent" text: it would hide real permission faults on every other read.
 
@@ -316,7 +320,7 @@ Added by the second review (2026-12-17), all in `tests/test_sa_orphans.py`: `tes
 - `README.md`: `principals`, `foreign_members`, the new key, the orphan rule.
 - `AGENTS.md`: both audits, `foreign_members`, and the bullet "One writer per service-account policy" (`:83-92`). It says the project's own automation writes only `<deployable>-deployer` accounts. Add: "With `project.accounts: project-owned` it also makes and writes the `<deployable>-run` accounts; this config declares none of them."
 - The header of `bootstrap/foreign-grantable-roles.txt` (item 4).
-- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run."
+- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run." *(Superseded by the entry of 2026-12-17, v1.19.1: that last sentence no longer holds.)*
 
 **All files of this change:** `engine/providers/gcp.py`, `bootstrap/foreign-grantable-roles.txt`, `README.md`, `AGENTS.md`, `DECISIONS.md` (that one line only), `tests/_retire_fakes.py`, and in `tests/`: `test_engine.py`, `test_sa_orphans.py`, `test_secret_audit.py`, `test_foreign_members.py`, `test_image_consumers.py`, `test_repo_links.py`, `test_human_managed.py`.
 
@@ -446,7 +450,7 @@ is existing behaviour, not changed here. Pub/Sub foreign grants stay out of scop
 
 **Alternatives.** Add PERMISSION_DENIED (or "may not exist") to `_ABSENT_MARKERS`: that would hide real permission faults on every read. Treat a denied read of a retired SA as deleted: that cannot tell a soft-deleted SA from a live one the identity cannot read, which matters to `retire_check`. Apply the list rule to non-retired SAs too: such an SA cannot be re-created for 30 days anyway, so a crash is the honest signal.
 
-**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run.
+**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run. *(Superseded by the entry of 2026-12-17, v1.19.1: that last sentence no longer holds.)*
 
 ## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
 

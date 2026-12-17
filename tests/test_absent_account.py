@@ -21,9 +21,10 @@ class Stub:
     """P.gcloud stub. `live`: SA names that exist. `answers`: what a read of a MISSING account says,
     cycled per read: "nf" / "pd". `listing`: emails the list returns; None = the live accounts."""
 
-    def __init__(self, live=("keeper",), answers=("nf",), listing=None, list_fails=False, other=None):
+    def __init__(self, live=("keeper",), answers=("nf",), listing=None, list_fails=False, other=None,
+                 list_err=LIST_ERR):
         self.live, self.answers, self.listing = list(live), list(answers), listing
-        self.list_fails, self.other = list_fails, other
+        self.list_fails, self.other, self.list_err = list_fails, other, list_err
         self.reads, self.lists, self.calls, self.n = [], 0, [], 0
 
     def __call__(self, args, project=None, check=True):
@@ -31,7 +32,7 @@ class Stub:
         if args[:3] == ["iam", "service-accounts", "list"]:
             self.lists += 1
             if self.list_fails:
-                raise subprocess.CalledProcessError(1, args, stderr=LIST_ERR)
+                raise subprocess.CalledProcessError(1, args, stderr=self.list_err)
             em = self.listing if self.listing is not None else [email(n) for n in self.live]
             return subprocess.CompletedProcess(args, 0, stdout="\n".join(em), stderr="")
         if args[:2] == ["iam", "service-accounts"] and args[2] in ("describe", "get-iam-policy"):
@@ -196,6 +197,118 @@ def test_dry_run_with_several_missing_accounts_gives_the_same_plan_for_any_answe
     assert (only_pd, n_pd) == (base, n_base), (base, only_pd)
     other_order, n_o, _ = _plan(("pd", "nf"))
     assert (other_order, n_o) == (base, n_base)
+
+
+# ── every call site goes through sa_gout: put one back to `gout` and its test turns red ───────────
+def _missing_ghost_stub(**kw):
+    """keeper is live and listed; ghost is missing and every read of it is denied; the list is not empty."""
+    s = Stub(live=("keeper",), answers=("pd",), **kw)
+    _install(s)
+    return s
+
+
+def test_site_describe_created_first_and_loop_reads():
+    _missing_ghost_stub()
+    args = ["iam", "service-accounts", "describe", email("ghost"), "--project", PROJECT]
+    _, exc, ret = call(P._describe_created, args, email("ghost"))
+    assert exc is None and ret == "", (exc, ret)
+    s = Stub(live=("keeper",), answers=("nf", "pd", "good"))      # created: absent, then denied, then good
+    _install(s)
+    P._CREATED.add(email("ghost"))
+    _, exc, ret = call(P._describe_created, args, email("ghost"))
+    assert exc is None and ret == "x", (exc, ret)
+
+
+def test_site_sa_user_members_and_resource_policy():
+    _missing_ghost_stub()
+    _, exc, ret = call(P.sa_user_members, PROJECT, email("ghost"))
+    assert exc is None and ret == [], (exc, ret)
+    _, exc, ret = call(P.resource_policy, "service_accounts", email("ghost"), PROJECT)
+    assert exc is None and ret == [], (exc, ret)
+
+
+def test_site_ensure_act_as_target_and_deployer():
+    cfg = {"project": {"gcp_id": PROJECT, "github_org": "o"},
+           "service_accounts": [{"name": "keeper", "act_as": ["ghost"]}, {"name": "ghost"}]}
+    _missing_ghost_stub()
+    out, exc, _ = call(P.ensure_act_as, cfg, PROJECT)
+    assert exc is None and "would" in out and "act_as keeper" in out, (exc, out)
+    cfg = {"project": {"gcp_id": PROJECT, "github_org": "o"},
+           "service_accounts": [{"name": "ghost-run", "deployed_by": ["ghost-deployer"]}]}
+    _missing_ghost_stub()
+    out, exc, _ = call(P.ensure_act_as, cfg, PROJECT)
+    assert exc is not None and "deployer ghost-deployer absent" in str(exc.code), (exc, out)
+
+
+def test_site_prune_wif_and_live_declared_sas():
+    cfg = {"project": {"gcp_id": PROJECT, "github_org": "o"}, "wif": {"pool": "pool", "provider": "prov"},
+           "service_accounts": [{"name": "keeper"}, {"name": "ghost"}]}
+    _missing_ghost_stub()
+    P._PROJECT_NUMBERS.clear()
+    out, exc, _ = call(P.prune_wif, cfg, PROJECT)
+    assert exc is None, (exc, out)
+    _missing_ghost_stub()
+    _, exc, ret = call(P._live_declared_sas, cfg, PROJECT)
+    assert exc is None and ret == ["keeper"], (exc, ret)
+
+
+def _empty_list_then_missing():
+    s = Stub(live=("keeper",), answers=("pd", "pd", "nf"), listing=[])
+    _install(s)
+    return s
+
+
+def test_site_retire_check_describe():
+    cfg = {"service_accounts": [{"name": "keeper"}, {"name": "old-bot", "retire": True}]}
+    _empty_list_then_missing()
+    out, exc, _ = call(P.retire_check, cfg, PROJECT)
+    assert exc is None and "old-bot: deleted, drop the entry" in out, (exc, out)
+
+
+def test_site_refuse_remade_tombstones_describe():
+    cfg = {"service_accounts": [{"name": "keeper"}, {"name": "old-bot", "retire": True}]}
+    _empty_list_then_missing()
+    _, exc, _ = call(P._refuse_remade_tombstones, cfg, PROJECT)
+    assert exc is None, exc
+
+
+# ── the loops keep any other error a hard stop; the account-domain check; the list's own errors ──
+def test_other_error_during_either_reask_loop_is_a_hard_stop():
+    s = Stub(answers=("pd", "ERROR: UNAVAILABLE: later"), listing=[])        # empty-list loop
+    _, exc, _ = _read(s)
+    assert exc is not None and "UNAVAILABLE" in str(exc.code), exc
+    s = Stub(answers=("pd", "ERROR: UNAVAILABLE: later"))                    # created-this-run loop
+    _install(s)
+    P._CREATED.add(email("ghost"))
+    _, exc, _ = call(P.sa_gout, ["iam", "service-accounts", "describe", email("ghost")], PROJECT)
+    assert exc is not None and "UNAVAILABLE" in str(exc.code), exc
+
+
+def test_only_project_made_accounts_are_settled_by_the_list():
+    for em in ("123-compute@developer.gserviceaccount.com", "ghost@example.com"):
+        s = Stub(answers=("pd",), listing=[])
+        _, exc, _ = _read(s, email_=em)
+        assert exc is not None and "PERMISSION_DENIED" in str(exc.code) and s.lists == 0, (em, exc, s.lists)
+
+
+def test_a_list_that_fails_with_not_found_is_not_an_empty_list():
+    s = Stub(answers=("pd",), list_fails=True,
+             list_err="ERROR: (gcloud.iam.service-accounts.list) NOT_FOUND: gone")
+    _, exc, _ = _read(s)
+    msg = str(exc.code) if exc else ""
+    assert "PERMISSION_DENIED" in msg and "NOT_FOUND: gone" in msg, msg
+    assert len(_reads_of(s, email("ghost"))) == 1, s.reads       # stopped at once, no ten reads
+
+
+def test_created_account_denied_then_not_found_reads_as_missing_and_never_creates():
+    """Said exactly in README: the first non-denied answer is used. NOT_FOUND reads as missing, as it did
+    before; a created account's own waits live in _describe_created and the bind retry."""
+    s = Stub(answers=("pd", "nf"))
+    _install(s)
+    P._CREATED.add(email("ghost"))
+    _, exc, ret = call(P.sa_gout, ["iam", "service-accounts", "describe", email("ghost")], PROJECT)
+    assert exc is None and ret == "", (exc, ret)
+    assert not any(a[:3] == ["iam", "service-accounts", "create"] for a in s.calls)
 
 
 if __name__ == "__main__":
