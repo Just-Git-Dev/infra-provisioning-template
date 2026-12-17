@@ -151,7 +151,7 @@ _DENIED_READS = 10                      # the same read, at most this many times
 def _single_sa(args):
     """The email when `args` read ONE project-made service account (`iam service-accounts describe |
     get-iam-policy <email> ...`), else None. A default or Google-managed account is not in the project's
-    list by name, so its read is never settled by the list."""
+    list, so for it a denied read stops (or never reaches the list at all)."""
     if (args[:2] == ["iam", "service-accounts"] and len(args) > 3 and args[2] in _SA_READS
             and args[3].endswith(_SA_DOMAIN) and "@" in args[3]):
         return args[3]
@@ -448,7 +448,7 @@ def _retired_and_unlisted(sa, project, listed):
     cache (`[None]` at the call site) so the list is read at most once, and only if a retired SA
     is met. An EMPTY list is no evidence (`Listed 0 items` exits 0 and reads as ''): it returns
     False, so the caller's own per-SA read decides as before (NOT_FOUND = absent, a denied read
-    exits). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
+    is settled by `sa_gout`). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
     if not _retired(sa):
         return False
     if listed[0] is None:
