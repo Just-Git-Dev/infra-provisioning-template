@@ -16,6 +16,7 @@ Ensure writes unconditional bindings, one role per call. Prune removes only an u
 role a DECLARED foreign member holds and the config no longer lists.
 Run: python3 tests/test_foreign_members.py   (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys

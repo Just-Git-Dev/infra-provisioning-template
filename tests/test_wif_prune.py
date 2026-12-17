@@ -4,6 +4,7 @@ It removes a roles/iam.workloadIdentityUser member from a DECLARED service accou
 member comes from THIS project's own WIF pool and config no longer declares it. Everything else is
 "not ours, kept". Every cloud seam is stubbed; nothing here reaches gcloud.
 Run: python3 tests/test_wif_prune.py   (or: python3 -m pytest tests/ -q)"""
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys

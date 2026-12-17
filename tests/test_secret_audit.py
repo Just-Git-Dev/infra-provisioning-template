@@ -17,6 +17,7 @@ role, any binding carrying a `condition`. The audit is registered as HANDLERS["s
 only; all secrets absent = `examined 0 secret(s) (N absent: not adopted yet)`, exit 0). It issues NO mutating gcloud call and prints
 `examined N secret(s)`. An absent secret is `info`, not examined, not a finding.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import os
 import subprocess

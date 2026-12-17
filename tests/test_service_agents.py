@@ -6,6 +6,7 @@ and adds `(<fixed role>, member)` to the SA's declared grants, so the exact `sa_
 flagging it. Nothing is written (phase 2 will ensure it) and prune never removes it.
 Same seam as test_repo_links.py: recording gcloud stub, scripted reads.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys

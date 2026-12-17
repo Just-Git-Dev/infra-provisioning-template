@@ -4,6 +4,7 @@
 unpinned `pip install pyyaml` lets a swapped PyPI artefact run beside it. So every install (the
 action, the workflows, the Makefile's venv) must be `--require-hashes --only-binary :all: -r <file>`
 where that file pins `name==ver` with a sha256 for every line. `requirements-ci.txt` is generated
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 from `requirements-ci.in` by `make lock`; this test fails when the two disagree.
 
 Run:

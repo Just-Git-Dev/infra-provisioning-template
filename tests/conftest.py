@@ -16,26 +16,7 @@ def _restore_config_root():
         os.environ["PROVISION_CONFIG_ROOT"] = prev
 
 
-_CLOUD_CLIS = {"gcloud", "kubectl", "gsutil", "bq", "gh", "docker", "helm", "terraform", "aws", "az"}
-
-
-@pytest.fixture(autouse=True)
-def _no_real_cloud_cli(monkeypatch):
-    """A test that reaches a cloud CLI without faking it (a config with a kubernetes target and
-    only `gcloud` faked ran the real `kubectl` against the laptop's current context) fails here
-    instead. Tests fake the seam (`gcp.gcloud`, `kubernetes.kubectl`) or replace subprocess.run."""
-    import subprocess
-    real_run, real_popen = subprocess.run, subprocess.Popen
-
-    def guard(real):
-        def call(cmd, *a, **k):
-            argv = [cmd] if isinstance(cmd, (str, bytes, os.PathLike)) else list(cmd)
-            if argv and os.path.basename(os.fsdecode(argv[0])) in _CLOUD_CLIS:
-                raise AssertionError(f"a test started a real cloud CLI, unfaked: {argv!r}")
-            return real(cmd, *a, **k)
-        return call
-    monkeypatch.setattr(subprocess, "run", guard(real_run))
-    monkeypatch.setattr(subprocess, "Popen", guard(real_popen))
+import _no_cloud_cli  # noqa: F401  (the guard against a real cloud CLI; every test file imports it too)
 
 
 @pytest.fixture(autouse=True)

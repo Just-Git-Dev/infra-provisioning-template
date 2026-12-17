@@ -1,6 +1,7 @@
 """IP3 fallback: GCP cannot express "revoke but never grant", so a project role the provisioner
 cannot remove (outside the CONFIG ROOT's grantable-roles.txt) is reported `stray`, never planned
 as `~ would unbind`. Run: python3 tests/test_stray_roles.py   (or: python3 -m pytest tests/ -q)"""
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import os
 import sys
 

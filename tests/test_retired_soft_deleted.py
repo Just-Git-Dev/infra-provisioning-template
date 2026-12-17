@@ -7,6 +7,7 @@ with PERMISSION_DENIED "(or it may not exist)", for every caller, so the fail-lo
 engine detects a deleted retired SA from the project's `service-accounts list` instead (DECISIONS
 2026-12-08). The REAL gout runs here over a stubbed gcloud (install_via_gcloud); nothing reaches
 gcloud. Run: python3 tests/test_retired_soft_deleted.py   (or: python3 -m pytest tests/ -q)"""
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import os
 import sys
 

@@ -3,6 +3,7 @@
 Declared per SA as `[{role, condition: {title, expression}}]`; the engine NEVER grants or removes it.
 sa_audit and `prune service_accounts` recognise an exact match instead of calling it a stray.
 Every cloud seam is stubbed. Run: python3 tests/test_human_managed.py   (or: python3 -m pytest tests/ -q)"""
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys

@@ -1,11 +1,12 @@
 """sa_audit orphan check: a live SA that config neither declares, retires, nor names in a
 `deployed_by` list. Run: python3 tests/test_sa_orphans.py   (or: python3 -m pytest tests/ -q)"""
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _retire_fakes import (ORIG_GCLOUD, P, PROJECT, call, config_root, install, install_via_gcloud,  # noqa: E402
+from _retire_fakes import (P, PROJECT, call, config_root, install, install_via_gcloud,  # noqa: E402
                            model_gout, runner)
 
 CFG = {"service_accounts": [{"name": "keeper"}, {"name": "api-run", "deployed_by": ["api-deployer"]},
@@ -787,17 +788,6 @@ def test_accounts_key_beside_targets_is_refused_whatever_its_value():
         install(model_gout(live=[]))
         out, exc, _ = call(provision.run, "k")
         assert exc is not None and str(exc.code) == want, (value, exc, out)
-
-
-def test_a_test_cannot_start_a_real_cloud_cli():
-    import subprocess
-    import pytest
-    for cmd in (["kubectl", "version"], ["/usr/local/bin/gcloud", "info"], ["gh", "auth", "status"]):
-        with pytest.raises(AssertionError, match="real cloud CLI"):
-            subprocess.run(cmd, capture_output=True)
-    with pytest.raises(AssertionError, match="real cloud CLI"):
-        ORIG_GCLOUD(["info"])        # the unfaked seam (other tests replace P.gcloud and do not restore it)
-    assert subprocess.run(["true"]).returncode == 0      # anything else still runs
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Failing stub: a test reached this CLI unfaked (see tests/_no_cloud_cli.py).
+echo "a test started a real cloud CLI, unfaked: helm $*" >&2
+exit 97

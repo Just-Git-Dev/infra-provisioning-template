@@ -37,6 +37,7 @@ CONTRACT the implementer must meet
     'undeclared'>")` (the `_audit_scope_grants` / prune_provisioner shape). It issues NO mutating
     gcloud call of any kind: no remove-iam-policy-binding, no set-iam-policy, no add-*.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import os
 import sys

@@ -9,6 +9,7 @@ Scope: the gcp provider is the access/identity broker — three subsystems,
 app-owned and have no handlers here (see DECISIONS 2026-07-01 + ADR-001). The
 core/provider split is ADR-003.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import json
 import os
@@ -26,6 +27,9 @@ _ORIG_GOUT = P.gout   # drive() monkeypatches P.gout; keep the real one for gout
 def drive(handler, cfg, gout_map, project="p"):
     """Run a handler in dry-run with gout stubbed from gout_map(args)->str."""
     core.DRY = True   # the dry-run gate lives in core (shared across providers)
+    # Run as a plain script (`make tests`) conftest.py's clearing never runs, and a test that left an SA in
+    # _CREATED made a later one wait through the real 90 s bind-retry backoff (12 min stalled in CI).
+    P._CREATED.clear()
 
     def gout(args, project=None):
         if args[:2] == ["projects", "get-iam-policy"] and "--format=json" in args:

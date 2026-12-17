@@ -20,6 +20,7 @@ identity that is no longer derived (no tombstone needed); a whole consumer is wi
 `{project, revoke: true}`.
 Run: python3 tests/test_image_consumers.py   (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys

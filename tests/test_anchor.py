@@ -6,6 +6,7 @@ so both anchors take their create/grant branches. In dry-run those branches must
 
 Run: python3 -m pytest tests/ -q   (or: python3 tests/test_anchor.py)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import os
 import re
 import subprocess

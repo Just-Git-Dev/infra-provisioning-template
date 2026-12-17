@@ -8,6 +8,7 @@ test that calls git inside a hook otherwise acts on the hooked repo.
 Run:
     python3 tests/test_pre_push_hook.py     (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import os
 import re
 import subprocess

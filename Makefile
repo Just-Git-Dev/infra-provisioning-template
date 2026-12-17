@@ -89,6 +89,7 @@ tests: venv
 	$(PY) tests/test_ci_make_targets.py
 	$(PY) tests/test_pre_push_hook.py
 	$(PY) tests/test_hash_locked_installs.py
+	$(PY) tests/test_no_real_cloud_cli.py
 	$(PYBIN) scripts/test_check_secrets.py
 
 # Fails when a local linter differs from the version CI pins: another version is not the same gate.
