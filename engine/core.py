@@ -89,6 +89,15 @@ def undo(run, describe):
     c("del", describe)
 
 
+class ReadFailed(SystemExit):
+    """The hard exit of `read`; a SystemExit (same message, same code), carrying gcloud's stderr so a
+    caller that knows one failure text means something else for ONE kind of resource can tell."""
+
+    def __init__(self, msg, stderr=""):
+        super().__init__(msg)
+        self.stderr = stderr
+
+
 def read(run, absent_markers, label=""):
     """Fail-loud read. `run` returns stdout (str) or raises CalledProcessError.
 
@@ -101,4 +110,4 @@ def read(run, absent_markers, label=""):
         err = e.stderr or ""
         if any(m in err for m in absent_markers):
             return ""
-        sys.exit(f"read failed (not an 'absent' result): {label}\n{err.strip()}")
+        raise ReadFailed(f"read failed (not an 'absent' result): {label}\n{err.strip()}", err)

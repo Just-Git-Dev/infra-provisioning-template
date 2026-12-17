@@ -493,6 +493,28 @@ or `deployed_by` or a `resource_roles.service_accounts` / `principals` target.
   when `iam service-accounts list` leaves it out, because for 30 days after a delete GCP answers its
   policy read with PERMISSION_DENIED, not NOT_FOUND. `sa_audit`, `prune act_as` and `prune wif` use
   the same rule. An empty list proves nothing, so the SA's own read decides then.
+- **A missing service account can answer `NOT_FOUND` or `PERMISSION_DENIED`, at random.** Measured
+  read-only as project Owner: for an account that does not exist (never created, or deleted),
+  `describe` and `get-iam-policy` answer, about half each, `NOT_FOUND` or `PERMISSION_DENIED ...
+  (or it may not exist)`. A live account always answers correctly. So the engine reads every
+  single-account `describe` / `get-iam-policy` through one helper (`sa_gout`) with this rule:
+  1. `NOT_FOUND` = missing.
+  2. `PERMISSION_DENIED` on that read: read the account list of the project the account lives in
+     (read fresh each time, never kept from before the run created an account). The account is
+     in the list: a real permission fault, the run stops with the original error. The list is not
+     empty and does not hold it: missing. The list is empty (exit 0, nothing in it): no evidence,
+     so the same read is asked again, at most 10 times in all; any `NOT_FOUND` = missing, any good
+     answer is used, all denied stops with the original error. The list cannot be read: stop,
+     both errors shown.
+  3. `PERMISSION_DENIED` on anything that is not a service account stays a hard stop; it is never
+     added to the general list of absent texts.
+  4. Any other error stays a hard stop.
+  5. A missing account reads exactly as a `NOT_FOUND` one did (empty), never as "exists with no
+     grants".
+  Apply mode: an account this run created may be absent from the list for a short time. A denied
+  read of such an account is never "missing" (that would create it twice or drop a check): it is
+  re-asked on the bind-retry schedule (waits of 2, 4, 8, 16, 30, 30 s), a good answer is used, and
+  if it stays denied the run stops with the original error.
 - `sa_audit` reports an **orphan**: a live `<name>@<project>.iam.gserviceaccount.com` that config
   neither declares, nor marks `retire: true`, nor names in a `deployed_by` list. Google-managed
   agents, the default compute SA, `firebase-adminsdk-*` and the anchor SA are excluded. It warns

@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-44 entries. Newest first.
+45 entries. Newest first.
 
+- `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
 - [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
 - [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
 - [2026-12-11 — Every pip install is hash-locked](#2026-12-11--every-pip-install-is-hash-locked)
@@ -51,6 +52,20 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-17 — A missing service account reads as missing (v1.19.1)
+
+**Symptom.** The first dry-run of a new project stopped partway with `PERMISSION_DENIED ... (or it may not exist)` on an account it was about to create.
+
+**Root cause.** For an account that does not exist, `describe` and `get-iam-policy` answer NOT_FOUND or PERMISSION_DENIED at random, about half each, for the project Owner too (measured 2026-12-17, read-only). The entry of 2026-12-08 said a never-created account always gives NOT_FOUND: that was wrong. A live account answered correctly every time, and `service-accounts list` was steady. The engine stops on a denied read, so a run with several new accounts almost never finished.
+
+**Decision.** A denied read of ONE service account is settled by the account list of its project (`sa_gout`; the rule is in the README). In the list: a real permission fault, stop. Not in a list that holds others: missing. An empty list is no evidence, so the read is asked again, 10 times at most. An account created in this run is never read as missing on a denied answer.
+
+**Alternative rejected.** PERMISSION_DENIED as a general "absent" text: it would hide real permission faults on every other read.
+
+**Why it was not caught.** The test stubs always answered NOT_FOUND for a missing account, because the entry above said so.
+
+**Prevention.** A dry-run test with several missing accounts and both answers mixed must give the same plan as NOT_FOUND alone.
 
 ## 2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)
 

@@ -118,11 +118,13 @@ def test_e_listed_non_retired_sa_with_denied_policy_read_still_exits():
         assert exc is not None and "PERMISSION_DENIED" in str(exc.code), (fn.__name__, exc, out)
 
 
-def test_e_unlisted_non_retired_sa_with_denied_read_still_exits():
-    """A DECLARED live SA deleted by hand stays fail-loud: only `retire: true` reads the list."""
-    _soft_deleted(denied=("keeper",), live=())
+def test_e_unlisted_non_retired_sa_with_denied_read_reads_as_missing():
+    """Since v1.19.1 any SA whose denied read is not in a non-empty list is missing (a never-created
+    account answers PERMISSION_DENIED too): the declared SA is skipped, not a hard stop. The list is
+    non-empty here (one other account), so the list can speak."""
+    _soft_deleted(denied=("keeper",), live=("other",))
     out, exc, _ = call(P.report_service_accounts, CFG, PROJECT)
-    assert exc is not None and "PERMISSION_DENIED" in str(exc.code), (exc, out)
+    assert exc is None and "keeper: no readable policy (SA absent?)" in out, (exc, out)
 
 
 if __name__ == "__main__":
