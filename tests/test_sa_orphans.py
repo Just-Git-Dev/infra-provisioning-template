@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _retire_fakes import (P, PROJECT, call, config_root, install, install_via_gcloud,  # noqa: E402
+from _retire_fakes import (ORIG_GCLOUD, P, PROJECT, call, config_root, install, install_via_gcloud,  # noqa: E402
                            model_gout, runner)
 
 CFG = {"service_accounts": [{"name": "keeper"}, {"name": "api-run", "deployed_by": ["api-deployer"]},
@@ -691,6 +691,113 @@ def test_accounts_key_beside_targets_is_refused():
     install(model_gout(live=["api-run"]))
     out, exc, _ = call(provision.run, "k", only="wif")
     assert want not in (out + str(getattr(exc, "code", ""))), (exc, out)
+
+
+# ── third review 2026-12-17 (round 4) ────────────────────────────────────────────────────────────
+def _blank_display_name_model(live, descriptions):
+    """What gcloud prints: `value(displayName,description)` of a blank display name starts with a
+    tab, and the REAL gout strips it (core.read), so the description reads as the display name."""
+    base = model_gout(live=live, descriptions=descriptions, list_returns="")
+    seen = []
+
+    def model(args, project=None):
+        seen.append(list(args))
+        if args[:3] == ["iam", "service-accounts", "describe"]:
+            name = args[3].split("@")[0]
+            if "--format=value(description)" in args:
+                return descriptions[name] + "\n"
+            return "\t" + descriptions[name] + "\n"
+        return base(args, project)
+    return model, seen
+
+
+def test_blank_display_name_does_not_hide_a_live_marked_tombstone():
+    # T1: an empty list, and a marked account with a blank display name
+    for kw in ({"retire": True, "apply": True}, {"prune": True, "apply": True, "only": "act_as"}):
+        _tombstone_cfg()
+        model, seen = _blank_display_name_model(["api-run"], {"api-run": MARK + "x"})
+        install_via_gcloud(model, lambda args: False)
+        out, exc, _ = call(provision.run, "k", **kw)
+        assert exc is not None and str(exc.code) == TOMBSTONE_WANT, (kw, exc, out)
+        assert not any("delete" in a or "binding" in " ".join(a) for a in seen), seen
+
+
+def test_every_retired_entry_is_read_when_the_account_list_is_empty():
+    # T2: two tombstones, only the second is live and marked; the list answers ''
+    for order in (("old-bot", "api-run"), ("api-run", "old-bot")):
+        config_root(cfg={"project": {"gcp_id": PROJECT, "github_org": "o", "accounts": "project-owned"},
+                         "service_accounts": [{"name": n, "retire": True} for n in order]}, key="k")
+        rec = install(model_gout(live=["api-run"], descriptions={"api-run": MARK + "x"}, list_returns=""))
+        out, exc, _ = call(provision.run, "k", retire=True, apply=True)
+        assert exc is not None and str(exc.code) == TOMBSTONE_WANT, (order, exc, out)
+        assert rec.calls == [], rec.calls
+
+
+def test_the_marker_in_an_empty_list_fallback_needs_the_exact_prefix():
+    for desc in (MARK.strip() + "x", "made by " + MARK + "hand", "", "Project-Owned"):
+        _tombstone_cfg()
+        install(model_gout(live=["api-run"], descriptions={"api-run": desc}, list_returns=""))
+        out, exc, _ = call(provision.run, "k")
+        assert "made this name again" not in (out + str(getattr(exc, "code", ""))), (desc, exc, out)
+
+
+def test_only_a_service_account_set_is_an_account_set():
+    other = "principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/*"
+    longer = SET_MEMBER + "/x"
+    install(_made_policy([{"role": "roles/editor", "members": [other, longer]}], "api-run"))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None and "holds project role" not in out, (exc, out)
+    # a set of any project number is reported, one line per role
+    s999 = SET_MEMBER.replace("/123/", "/999/")
+    install(_made_policy([{"role": "roles/editor", "members": [s999]},
+                          {"role": "roles/viewer", "members": [SET_MEMBER]}], "api-run"))
+    out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+    assert exc is None and f"project-made SA {s999} holds project role roles/editor," in out, out
+    assert f"project-made SA {SET_MEMBER} holds project role roles/viewer," in out, out
+
+
+def test_a_bad_binding_after_a_good_one_is_unreadable():
+    config_root()
+    base = model_gout(live=["keeper", "api-run"], descriptions={"api-run": MARK + "x"}, extra_listed=EXCLUDED)
+    good = '{"role": "roles/owner", "members": ["user:a@example.com"]}'
+    for bad in ("null", '"x"', '{"role": "r", "members": "m"}'):
+        install(_with_policy(base, '{"bindings": [' + good + ", " + bad + "]}"))
+        out, exc, _ = call(P.report_service_accounts, OWNED, PROJECT)
+        assert exc is not None and "could not be read" in str(exc.code), (bad, exc, out)
+
+
+def test_env_secret_rule_is_the_suffix_and_covers_every_secret():
+    own = {"accounts": "project-owned"}
+    role = ["roles/secretmanager.secretAccessor"]
+    _, exc, _ = call(P.validate, {"project": own, "service_accounts": [
+        {"name": "k", "resource_roles": {"secrets": {"api-env-key": role, "env": role, "-envx": role}}}]})
+    assert exc is None, exc
+    _refuse({"project": own, "service_accounts": [
+        {"name": "k", "resource_roles": {"secrets": {"shared": role, "api-env": role}}}]},
+            "service account 'k' resource_roles.secrets names secret 'api-env'")
+
+
+def test_accounts_key_beside_targets_is_refused_whatever_its_value():
+    want = ("project.accounts is set at the top of a config with targets:, where it is not read. "
+            "Set it under project: of each target.")
+    target = {"kind": "gcp", "project": {"gcp_id": PROJECT, "github_org": "o"}}
+    for value in ("", None, False, "nope"):
+        config_root(cfg={"project": {"gcp_id": PROJECT, "github_org": "o", "accounts": value},
+                         "targets": [target]}, key="k")
+        install(model_gout(live=[]))
+        out, exc, _ = call(provision.run, "k")
+        assert exc is not None and str(exc.code) == want, (value, exc, out)
+
+
+def test_a_test_cannot_start_a_real_cloud_cli():
+    import subprocess
+    import pytest
+    for cmd in (["kubectl", "version"], ["/usr/local/bin/gcloud", "info"], ["gh", "auth", "status"]):
+        with pytest.raises(AssertionError, match="real cloud CLI"):
+            subprocess.run(cmd, capture_output=True)
+    with pytest.raises(AssertionError, match="real cloud CLI"):
+        ORIG_GCLOUD(["info"])        # the unfaked seam (other tests replace P.gcloud and do not restore it)
+    assert subprocess.run(["true"]).returncode == 0      # anything else still runs
 
 
 if __name__ == "__main__":

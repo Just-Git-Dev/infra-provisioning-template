@@ -61,7 +61,8 @@ def model_gout(live=(), roles=None, extra_listed=(), list_returns=None, projects
             if args[3] not in by_email:
                 return ""
             n = by_email[args[3]]
-            return "x\t" + ((descriptions or {})[n] if n in (descriptions or {}) else P._described(""))
+            desc = (descriptions or {})[n] if n in (descriptions or {}) else P._described("")
+            return desc if "--format=value(description)" in args else "x\t" + desc
         if args[:2] == ["iam", "service-accounts"] and args[2] == "get-iam-policy":
             return json.dumps({"bindings": []}) if args[3] in by_email else ""
         if args[:2] == ["projects", "get-iam-policy"] and "--format=json" in args:

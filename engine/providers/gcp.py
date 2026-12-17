@@ -2826,8 +2826,9 @@ def _refuse_remade_tombstones(cfg, project):
         marked = set()
         for name in retired:
             live = gout(["iam", "service-accounts", "describe", sa_email(name, project),
-                         "--format=value(displayName,description)"], project)
-            if live.partition("\t")[2].startswith(PROJECT_OWNED_MARKER):
+                         "--format=value(description)"], project)   # the description ALONE: a blank
+            # display name would put a leading tab first, and core.read strips it (a column shift)
+            if live.startswith(PROJECT_OWNED_MARKER):
                 marked.add(sa_email(name, project))
     for name in retired:
         if sa_email(name, project) in marked:
