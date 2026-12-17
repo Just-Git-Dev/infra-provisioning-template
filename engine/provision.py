@@ -108,6 +108,12 @@ def run(project_key, apply=False, only=None, prune=False, retire=False):
     with open(cfg_path) as fh:
         cfg = yaml.safe_load(fh)
 
+    if cfg.get("targets") and "accounts" in (cfg.get("project") or {}):
+        # Read nowhere: each target carries its own `project:`. Ignoring it would leave a marked
+        # account to --retire, so refuse it before any target and any gcloud call.
+        sys.exit("project.accounts is set at the top of a config with targets:, where it is not "
+                 "read. Set it under project: of each target.")
+
     mode = ("PRUNE " if prune else "RETIRE " if retire else "") + ("APPLY" if apply else "DRY-RUN")
     if retire:
         _retire_all(project_key, targets_of(cfg), mode)

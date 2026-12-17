@@ -9,6 +9,7 @@ Scope: the kubernetes provider is the tenancy/identity broker — namespace, quo
 network_policy, rbac, ksa (ADR-003 Phase 2). Exposure infra (Service/Ingress/TLS/DNS/
 HPA/PDB) is Phase 3 and has no handlers yet.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import os
 import sys

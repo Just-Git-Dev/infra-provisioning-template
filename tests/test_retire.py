@@ -3,6 +3,7 @@
 Seams stubbed (see _retire_fakes): nothing here can reach gcloud.
 Run: python3 tests/test_retire.py   (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import os
 import sys
 

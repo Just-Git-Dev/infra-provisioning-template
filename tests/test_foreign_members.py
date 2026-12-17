@@ -16,6 +16,7 @@ Ensure writes unconditional bindings, one role per call. Prune removes only an u
 role a DECLARED foreign member holds and the config no longer lists.
 Run: python3 tests/test_foreign_members.py   (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys
@@ -31,6 +32,7 @@ _REAL_GOUT_STRICT = P.gout_strict   # Recorder.install() replaces it; captured a
 AGENT = "serviceAccount:service-111@serverless-robot-prod.iam.gserviceaccount.com"
 OTHER = "serviceAccount:someone@elsewhere.iam.gserviceaccount.com"
 READER = "roles/artifactregistry.reader"
+WRITER = "roles/artifactregistry.writer"
 ALLOW = "roles/artifactregistry.reader\nroles/run.developer\nroles/monitoring.viewer\n"
 
 
@@ -197,6 +199,8 @@ def test_refuses_a_role_outside_the_foreign_list_even_if_project_grantable():
 def test_engine_foreign_list_is_seeded_with_exactly_image_read():
     """Widening this file is the risk surface: it starts at the one known need."""
     assert P.foreign_grantable_roles() == {READER}
+    # the repository-only set adds the one writer line, and nothing else
+    assert P.foreign_repository_roles() == {READER, WRITER}
 
 
 def test_refuses_a_missing_or_empty_reason():
@@ -623,6 +627,131 @@ def test_resource_roles_prune_of_own_sas_never_touches_a_foreign_member():
     assert not any(f"--member={RELEASER}" in c for c in rec.calls), rec.calls
     # positive control: the pruner did read this repo and removed the own SA's stray grant
     assert any(f"--member={keeper}" in c for c in rec.calls), rec.calls
+
+
+# ── a writer on ONE named repository (DECISIONS 2026-12-16, v1.19.0, item 4) ────────────────────
+# The engine's file lists the writer with the word `repository-only`: allowed under
+# `resource_roles: artifact_repositories`, never as a project role.
+WRITER_ALLOW = ALLOW + WRITER + "\n"
+
+
+def _w_ensure(cfg, repos, dry=False, allow=WRITER_ALLOW):
+    return _with_allow(lambda: _run_mode(P.HANDLERS["foreign_members"], cfg,
+                                         _ar_reads(repos), dry), body=allow)
+
+
+def test_foreign_writer_allowed_only_on_a_repository():
+    cfg = _rcfg({BACKEND: ["artifactregistry.writer"]})
+    where = "repository asia-southeast1/backend"
+    # not held: a planned bind in a dry-run, a bind in an apply, never a project-level call
+    rec, out, msg = _w_ensure(cfg, {BACKEND: []}, dry=True)
+    assert msg is None and rec.calls == [], (msg, out)
+    assert f"  ~ would   bind {WRITER} on {where} → {RELEASER}" in out.splitlines(), out
+    rec, out, msg = _w_ensure(cfg, {BACKEND: []})
+    assert msg is None, (msg, out)
+    assert f"  +   bind {WRITER} on {where} → {RELEASER}" in out.splitlines(), out
+    adds = _muts(rec, "add-iam-policy-binding")
+    assert len(adds) == 1 and adds[0][:3] == ["artifacts", "repositories", "add-iam-policy-binding"], adds
+    assert f"--role={WRITER}" in adds[0] and f"--member={RELEASER}" in adds[0], adds
+    # already held
+    rec, out, msg = _w_ensure(cfg, {BACKEND: [(WRITER, RELEASER)]})
+    assert msg is None and rec.calls == [], (msg, rec.calls)
+    assert f"  ✓   {where}: {WRITER} → {RELEASER}" in out.splitlines(), out
+    # under `roles:` (the whole project): refused at plan time, nothing written, dry-run or not
+    for dry in (True, False):
+        rec, out, msg = _w_ensure(_rcfg(roles=["artifactregistry.writer"]), {BACKEND: []}, dry=dry)
+        assert msg == (f"foreign_members: {RELEASER} would be granted {WRITER} on the whole "
+                       f"project; bootstrap/foreign-grantable-roles.txt allows it only on a named "
+                       f"repository (resource_roles: artifact_repositories)"), (msg, out)
+        assert rec.calls == [], rec.calls
+    # a repository that does not exist still exits, as today
+    rec, out, msg = _w_ensure(cfg, {})
+    assert msg and "does not exist" in msg and rec.calls == [], (msg, rec.calls)
+    # the role must ALSO be on the config root's list: the engine asks for both
+    rec, out, msg = _w_ensure(cfg, {BACKEND: []}, allow=ALLOW)
+    assert msg and WRITER in msg and "grantable-roles.txt" in msg, (msg, out)
+    assert rec.calls == [], rec.calls
+
+
+def test_foreign_writer_is_refused_in_prune_too():
+    """`_declared_foreign_members` runs before any write of prune, so the check holds there."""
+    cfg = _rcfg(roles=["artifactregistry.writer"])
+    rec, out, msg = _with_allow(lambda: _run_mode(P.PRUNERS["foreign_members"], cfg,
+                                                  _ar_reads({BACKEND: []}), False),
+                                body=WRITER_ALLOW)
+    assert msg and "on the whole project" in msg and rec.calls == [], (msg, out)
+
+
+def _role_file(text):
+    """Point the engine at a temp copy of bootstrap/ holding foreign-grantable-roles.txt = text."""
+    tmp = tempfile.mkdtemp(prefix="engine-", dir=os.path.join(os.path.dirname(__file__), "..",
+                                                              ".scratch"))
+    os.makedirs(os.path.join(tmp, "bootstrap"))
+    with open(os.path.join(tmp, "bootstrap", "foreign-grantable-roles.txt"), "w") as fh:
+        fh.write(text)
+    return tmp
+
+
+def test_foreign_role_file_refuses_an_unknown_word():
+    os.makedirs(os.path.join(os.path.dirname(__file__), "..", ".scratch"), exist_ok=True)
+    real = P.core.ROOT
+    try:
+        for line in ("roles/artifactregistry.writer everywhere",
+                     "roles/artifactregistry.writer repository-only extra",
+                     "roles/artifactregistry.reader  Repository-Only   # why"):
+            P.core.ROOT = _role_file("roles/artifactregistry.reader\n" + line + "\n")
+            for fn in (P.foreign_grantable_roles, P.foreign_repository_roles):
+                try:
+                    fn()
+                except SystemExit as e:
+                    want = line.split("#")[0].strip()
+                    assert str(e) == (f"bootstrap/foreign-grantable-roles.txt: cannot read line "
+                                      f"{want!r}; write '<role>' or '<role> repository-only'"), str(e)
+                else:
+                    raise AssertionError(f"{fn.__name__} accepted {line!r}")
+        # the good shapes: the first function leaves repository-only lines out, the second adds them
+        P.core.ROOT = _role_file("# c\nroles/artifactregistry.reader\n"
+                                 "roles/artifactregistry.writer repository-only  # push\n")
+        assert P.foreign_grantable_roles() == {READER}
+        assert P.foreign_repository_roles() == {READER, WRITER}
+    finally:
+        P.core.ROOT = real
+
+
+def test_derived_foreign_members_still_get_the_project_wide_set_only():
+    """image_consumers derives readers only. Run the derivation (a consumer config on disk) with the
+    writer on the config root's list too: every derived grant is the reader, made on a repository."""
+    from test_image_consumers import _bound, _muts as muts, _prod_cfg, _run  # lazy: it imports us
+    rec, out, msg = _run("ensure", _prod_cfg(), {BACKEND: []}, allow_extra=WRITER + "\n")
+    assert msg is None, (msg, out)
+    adds = muts(rec, "add-iam-policy-binding")
+    assert adds and _bound(rec), rec.calls
+    assert {a for c in adds for a in c if a.startswith("--role=")} == {f"--role={READER}"}, adds
+    assert all(c[:3] == ["artifacts", "repositories", "add-iam-policy-binding"] for c in adds), adds
+    assert WRITER not in P.foreign_grantable_roles()
+
+
+def test_foreign_role_file_refuses_a_duplicate_role():
+    """A role listed once bare and once `repository-only` would resolve to project-wide."""
+    os.makedirs(os.path.join(os.path.dirname(__file__), "..", ".scratch"), exist_ok=True)
+    real = P.core.ROOT
+    try:
+        P.core.ROOT = _role_file("# c\nroles/artifactregistry.writer repository-only\n\n"
+                                 "roles/artifactregistry.reader\nartifactregistry.writer\n")
+        for fn in (P.foreign_grantable_roles, P.foreign_repository_roles):
+            try:
+                fn()
+            except SystemExit as e:
+                assert str(e) == ("bootstrap/foreign-grantable-roles.txt: roles/artifactregistry.writer "
+                                  "is listed twice (lines 2 and 5)"), str(e)
+            else:
+                raise AssertionError(f"{fn.__name__} accepted a duplicate")
+    finally:
+        P.core.ROOT = real
+
+
+def test_the_engines_own_role_file_holds_no_duplicate():
+    assert P.foreign_repository_roles() == {READER, WRITER}
 
 
 if __name__ == "__main__":

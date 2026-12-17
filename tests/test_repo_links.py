@@ -37,6 +37,7 @@ CONTRACT the implementer must meet
     'undeclared'>")` (the `_audit_scope_grants` / prune_provisioner shape). It issues NO mutating
     gcloud call of any kind: no remove-iam-policy-binding, no set-iam-policy, no add-*.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import os
 import sys
@@ -78,11 +79,15 @@ class Recorder:
 def _with_live_list(cfg, reads):
     """The audit also lists live SAs (orphan check) and refuses an EMPTY list when SAs are
     declared. These tests stub every read; answer that one with the declared SAs."""
-    live = "\n".join(f"{sa['name']}@p.iam.gserviceaccount.com"
-                     for sa in cfg.get("service_accounts") or [])
+    emails = [f"{sa['name']}@p.iam.gserviceaccount.com" for sa in cfg.get("service_accounts") or []]
 
     def wrapped(args):
-        return live if args[:3] == ["iam", "service-accounts", "list"] else reads(args)
+        if args[:3] != ["iam", "service-accounts", "list"]:
+            return reads(args)
+        # answer in the format the call asks for (2026-12-09 RCA): JSON with a description, or emails
+        if "--format=value(email)" in args:
+            return "\n".join(emails)
+        return json.dumps([{"email": e, "description": ""} for e in emails])
     return wrapped
 
 
@@ -428,7 +433,10 @@ def test_audit_fails_when_it_examines_zero_service_accounts():
         if a[:3] == ["iam", "service-accounts", "describe"]:
             return "x"
         if a[:3] == ["iam", "service-accounts", "list"]:
-            return "\n".join(f"{n}@p.iam.gserviceaccount.com" for n in names)
+            if "--format=value(email)" in a:
+                return "\n".join(f"{n}@p.iam.gserviceaccount.com" for n in names)
+            return json.dumps([{"email": f"{n}@p.iam.gserviceaccount.com", "description": ""}
+                               for n in names])
         return ""
 
     rec, out, exit_msg = _run_mode(P.PRUNERS["sa_audit"], cfg, reads, False)

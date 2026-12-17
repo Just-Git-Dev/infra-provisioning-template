@@ -16,6 +16,9 @@ def _restore_config_root():
         os.environ["PROVISION_CONFIG_ROOT"] = prev
 
 
+import _no_cloud_cli  # noqa: F401  (the guard against a real cloud CLI; every test file imports it too)
+
+
 @pytest.fixture(autouse=True)
 def _clear_created_sas():
     """The gcp provider's created-this-run SA set is module state (the bind retry keys on it);

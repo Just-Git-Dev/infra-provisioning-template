@@ -7,6 +7,7 @@ hierarchy". Spec (AGENTS.md "Dry-run is ... accurate"): a `~ would` line is a ch
 The lookup goes through the real `gcloud` seam (P.gcloud) so error classification is exercised;
 the stub replays RECORDED gcloud output from tests/fixtures/ (commands in fixtures/README.md).
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import io
 import os
 import subprocess

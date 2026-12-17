@@ -234,7 +234,13 @@ Deliberately narrow, and it fails loud rather than widening quietly:
 - **The member must carry a `user:` or `group:` prefix.** A bare string would be handed to
   `gcloud` and could bind something unintended; a `serviceAccount:` member belongs in
   `resource_roles`, not here, and is rejected with that message.
-- **The target SA must already exist** — same fail-loud rule as `resource_roles`.
+- **The target SA must already exist, or be declared in the same config.** Same fail-loud rule as
+  `resource_roles`: the block binds, it never creates. An absent account that this config declares
+  under `service_accounts:` (not `retire: true`) is the one exception, and only in a dry-run: the
+  apply creates it first, so the dry-run prints one `~ would   bind <role> on service account <name> → <member>`
+  line per role, counted as a planned change, and goes on (its policy is not read). An apply, and
+  an undeclared account, still exit 1. `--only principals --apply` on an empty project still exits,
+  because that run creates no account; run the full apply.
 
 `--prune principals` removes a binding only when the member, the resource **and** the role are
 all ones this config declares. A human binding the config does not mention — anyone else's
@@ -324,6 +330,87 @@ touches only declared members. Replace `roles` and `resource_roles` with `revoke
 and its bindings on every repository. Then drop the entry. A member SA that was already deleted
 shows up as `deleted:serviceAccount:…`; no entry matches that form, so a human removes it.
 
+#### A foreign account may push to one named repository
+
+`bootstrap/foreign-grantable-roles.txt` lists `roles/artifactregistry.writer` with the word
+`repository-only`. It is allowed under `resource_roles: artifact_repositories`, and only there, so a
+staging pipeline can push the one image it builds to this project's registry:
+
+```yaml
+foreign_members:
+  - member: serviceAccount:github-releaser@my-project-staging.iam.gserviceaccount.com
+    resource_roles:
+      artifact_repositories:
+        asia-southeast1/backend: [artifactregistry.writer]
+    reason: "staging builds each image once and pushes it to this project's registry"
+```
+
+Under `roles:` the engine exits at plan time (dry-run, apply and prune alike): `would be granted
+roles/artifactregistry.writer on the whole project; ... allows it only on a named repository`. The
+engine enforces this, IAM does not: the config root's `grantable-roles.txt` may list the writer for
+the project's own accounts, and the provisioner's IAM condition does not cover a repository's policy.
+The role must be on both lists. The role can upload and download images and create and **move**
+tags; it has no delete on images, versions, tags or repositories, so deploy by digest. `--prune
+foreign_members` keeps its reach (project-wide roles only): the undeclared writer binding of a
+consumer identity that is neither derived nor declared any more is left alone, as before. An identity
+that is derived or declared now loses any repository binding this config does not list, the writer
+included, also as before. A role listed twice in the roles file is refused, naming both lines. Withdraw a hand-written one with `revoke: true`, then
+`--prune foreign_members`.
+
+### `project.accounts: project-owned` — the project makes its own accounts
+
+```yaml
+project:
+  gcp_id: my-project-staging
+  accounts: project-owned        # default: key absent = this config declares every account
+```
+
+For a project that lets this engine do the one-time setup only, while its own automation (a
+`repo-admin` account) creates its service accounts, says who may act as them and writes the policy
+of each `<d>-env` secret. Any value but the exact string `project-owned` exits 1 in every mode. In
+the mode, an account with `deployed_by`, a declared `description` starting `[project-owned]` (leading
+white space ignored) or not a string, or a target of `act_as`, `resource_roles.service_accounts` or
+`principals` that this config does not declare (one writer per policy), exits 1 too. A
+`retire: true` entry whose account is live and marked also stops every mode before any write of
+that target (with several `targets:`, a target before it has already written): the project has
+made the name again, so delete the entry. When the account list comes back empty, each retired
+account is read on its own, so an empty answer does not hide a live marked account. Under
+`resource_roles.secrets` a declared account may not name a secret ending `-env` (the project writes
+those policies), and `resource_roles` must be a mapping. A config with `targets:` may not set
+`project.accounts` at its top, where it is not read: set it under `project:` of each target.
+Without the key nothing changes.
+
+- **The orphan rule.** A live account whose description starts with exactly `[project-owned] `
+  (one trailing space, case-sensitive) is **marked**. With the mode on, `sa_audit` counts a marked
+  account that is neither declared nor excluded as project-made (`✓ project-made (N): a, b; their
+  policies are not examined here`); an unmarked one is an ORPHAN. With the mode off, a marked one
+  is an ORPHAN with a hint to set the key. Findings warn, and fail only under `--prune`; a
+  project-made account as such never fails it. This engine does not read who may act as a
+  project-made account: the project's weekly report-only register runs do. It does read what such an
+  account HOLDS on the project (the register reads no project-level IAM): one `projects
+  get-iam-policy` read, and every project-level role a project-made account holds, conditional
+  bindings included, is a line `project-made SA <email> holds project role <role>, which no config
+  grants: remove it; a project-made account may hold no project role`. A role given to the set of
+  all service accounts of a project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`)
+  is a line with that member in place of the email. It warns in a dry-run and an apply and fails
+  `--prune`; nothing is removed. An unreadable policy (not JSON, no `bindings` list) exits, never
+  "holds none". Roles given through a group, at folder or organization level, or on a resource are
+  not read. The summary counts
+  `N project-role finding(s)`. The account list is read as
+  `--format=json(email,description)`; `''` or `[]` is an empty list, and anything that is not a
+  JSON list of objects with an `email` exits `the live service-account list for <project> is not JSON`.
+- **The secret audit says it was skipped.** Its expected policy comes from `deployed_by`, so with the
+  mode on it makes no gcloud call and prints `skipped, project-owned` and
+  `secret_audit: examined 0 secret(s), skipped, project-owned`, with no warning, in every mode.
+- **Limits.** The `repo-admin` account may edit descriptions, so it could mark a rogue account; the
+  register's weekly report names every marked account missing from it. A marked account that is later
+  declared here loses its marker at the next apply: one account has one owner. `image_consumers` derives
+  readers from `deployed_by` and `act_as` on `<d>-run` accounts, so in this mode only the consumer's
+  Cloud Run agent is derived; any other account that rolls a service there needs its own
+  `foreign_members` line. A derived identity cannot also get a hand-written writer line (the entry
+  exits "drop the hand-written entry"). A writer line deleted without `revoke: true` stays live on
+  the repository while prune prints clean.
+
 ### `image_consumers` — registry readers derived from the consumer's config
 
 A prod project whose images another project runs (a staging project that deploys prod's exact
@@ -409,7 +496,8 @@ or `deployed_by` or a `resource_roles.service_accounts` / `principals` target.
 - `sa_audit` reports an **orphan**: a live `<name>@<project>.iam.gserviceaccount.com` that config
   neither declares, nor marks `retire: true`, nor names in a `deployed_by` list. Google-managed
   agents, the default compute SA, `firebase-adminsdk-*` and the anchor SA are excluded. It warns
-  on every run and fails under `--prune`.
+  on every run and fails under `--prune`. With `project.accounts: project-owned` a marked live
+  account is project-made, not an orphan (see that section).
 - **Stray roles.** A project role an SA holds that config does not declare AND that is outside
   `<config-root>/bootstrap/grantable-roles.txt` cannot be removed by the provisioner (IAM denies
   the revoke: GCP cannot express "revoke but never grant"). `--prune` reports it as

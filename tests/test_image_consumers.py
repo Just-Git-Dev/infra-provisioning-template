@@ -20,6 +20,7 @@ identity that is no longer derived (no tombstone needed); a whole consumer is wi
 `{project, revoke: true}`.
 Run: python3 tests/test_image_consumers.py   (or: python3 -m pytest tests/ -q)
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import json
 import os
 import sys
@@ -274,6 +275,24 @@ def test_prune_withdraws_a_consumer_identity_that_is_no_longer_derived():
     assert all(f"--member={gone}" in c for c in removes), removes
 
 
+def test_prune_leaves_a_consumers_undeclared_writer_alone():
+    """Prune's reach is the PROJECT-WIDE list (the reader only): the writer a consumer identity
+    holds on a repository, once it is no longer derived, is not declared and is not this prune's
+    to remove. A hand-written writer line is withdrawn with `revoke: true`, as any other."""
+    writer = "roles/artifactregistry.writer"
+    gone = _sa("old-deployer")                  # a consumer identity, no longer derived
+    other = "serviceAccount:someone@elsewhere.iam.gserviceaccount.com"
+    live = {BACKEND: [(READER, WEB_DEP), (writer, gone), (writer, other)]}
+    rec, out, msg = _run("prune", _prod_cfg(), live, allow_extra=writer + "\n")
+    assert msg is None, (msg, out)
+    assert rec.calls == [], rec.calls
+    # control: the same identity's undeclared READER is withdrawn, so the writer is skipped on
+    # purpose and not because nothing was looked at
+    rec, out, msg = _run("prune", _prod_cfg(), {BACKEND: [(READER, gone), (writer, gone)]})
+    removes = _muts(rec, "remove-iam-policy-binding")
+    assert len(removes) == 1 and f"--role={READER}" in removes[0] and f"--member={gone}" in removes[0], removes
+
+
 def test_prune_keeps_a_hand_declared_consumer_identity():
     smoke = _sa("github-smoke-reader")
     cfg = _prod_cfg(foreign=[{"member": smoke, "reason": "smoke reads digests",
@@ -302,6 +321,19 @@ def test_prune_never_touches_a_derived_members_unrelated_project_role():
     assert msg is None, (msg, out)
     assert not _muts(rec, "remove-iam-policy-binding"), rec.calls
     assert not core.STRAY, core.STRAY
+
+
+def test_prune_keeps_a_derived_identitys_project_wide_writer():
+    """The project-level prune uses the project-wide list (the reader only): a derived identity's
+    project-wide writer is kept, as in v1.18.0. A prune on the wider repository set would remove it."""
+    writer = "roles/artifactregistry.writer"
+    rec, out, msg = _run("prune", _prod_cfg(), {BACKEND: [(READER, STAGE_AGENT)]},
+                         project_bindings=[(writer, [STAGE_AGENT], None)],
+                         allow_extra=writer + "\n")
+    assert msg is None, (msg, out)
+    assert not _muts(rec, "remove-iam-policy-binding"), rec.calls
+    assert not core.STRAY, core.STRAY
+    assert "kept" in out and writer in out, out
 
 
 def test_consumer_tombstone_binds_nothing_and_prune_withdraws_every_consumer_grant():

@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-43 entries. Newest first.
+44 entries. Newest first.
 
+- [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
 - [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
 - [2026-12-11 — Every pip install is hash-locked](#2026-12-11--every-pip-install-is-hash-locked)
 - [2026-12-09 — Registry readers are derived from the consumer's config (image_consumers), with a Policy Troubleshooter read-back](#2026-12-09--registry-readers-are-derived-from-the-consumers-config-image_consumers-with-a-policy-troubleshooter-read-back)
@@ -50,6 +51,265 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)
+
+**Status: built, released in v1.19.0.** Nothing here existed in v1.18.0. This entry was the spec the builder implemented, test first. Code references are to `engine/providers/gcp.py` as of v1.18.0.
+
+**Why.** Some projects let this engine do the one-time setup only: APIs, the login pool, and a few top-level accounts. The project's own automation (run as a `repo-admin` account) then creates its service accounts, says who may act as them, and writes the policy of each `<d>-env` secret. v1.18.0 does not fit that split in four places:
+- a from-empty dry-run stops at `principals`;
+- every project-made account reads as an orphan;
+- the secret audit examines nothing and does not say why;
+- a staging pipeline cannot be allowed to push to a registry held in another project.
+
+**Off means today.** Without the `project.accounts` key, items 2 and 3 print, write and exit exactly as v1.18.0 does (item 7, the duplicate check in the role file, applies to everyone). One line differs, for an account no current caller has: a marked one (item 2) is an orphan today and stays one, with a hint added. Items 1 and 4 have no switch. Item 1 changes only a dry-run that exits today; item 4 accepts only a config that is refused today.
+
+### 1. `principals` plans a binding on an account the same run will create
+
+Today `ensure_principals` exits when the target account is absent (`:1062-1068`), in dry-run too, so a from-empty dry-run never reaches `foreign_members` or `wif`. An account counts as **declared here** when it is listed under `service_accounts:` of the same config without `retire: true`.
+
+| Target account | Dry-run | Apply |
+|---|---|---|
+| live, role held | `✓` line, as today | same |
+| live, role not held | `~ would` line, as today | binds, as today |
+| absent, declared here | **new:** one `~ would` line per role, counted as a planned change; go on to the next principal | as today: `service_accounts` has just created it, so the describe waits for it (up to 90 s), then binds; still absent = exit 1 |
+| absent, not declared here | exits 1, today's message | exits 1, today's message |
+
+The new line is the one a live, unbound account gets today:
+
+```
+  ~ would   bind roles/iam.serviceAccountTokenCreator on service account log-reader → user:someone@example.com
+```
+
+- The policy of an absent account is not read.
+- The exit message is unchanged: `principals: service account 'x' does not exist in <project>. Declare it under ...`.
+- `--only principals --apply` on an empty project still exits, because that run creates no account. Its dry-run prints `~ would`: run the full apply.
+- `--prune principals` is unchanged.
+- Not changed: `resource_roles.service_accounts` naming an absent account still exits. No known config needs it from empty.
+
+### 2. The opt-in: `accounts: project-owned`
+
+```yaml
+project:
+  gcp_id: my-project-staging
+  accounts: project-owned        # default: key absent = this config declares every account
+```
+
+**Validation** runs in `validate()`, so every mode refuses a bad config before its first gcloud call: dry-run, apply, `--only`, `--prune`, `--retire`. Each case exits 1:
+
+| Config | Message |
+|---|---|
+| any value but the exact string `project-owned` (an empty value and `true` included) | `project.accounts must be 'project-owned', or leave the key out, got <value!r>` |
+| in the mode, an account with a `deployed_by` key | `project.accounts is project-owned: service account '<name>' carries deployed_by. The project writes who may act as its accounts; drop the key.` |
+| in the mode, a declared `description` starting with `[project-owned]`, after leading white space is stripped | `project.accounts is project-owned: service account '<name>': its description may not start with '[project-owned]', which marks accounts the project makes` |
+| in the mode, a declared `description` that is not a string | `project.accounts is project-owned: service account '<name>': its description must be a string, got <value!r>` |
+| in the mode, a target in an `act_as` list, a `resource_roles.service_accounts` key, or a `principals` entry's `resource_roles.service_accounts` key, that is not declared under `service_accounts:` of this config without `retire: true` | `project.accounts is project-owned: <section> names service account '<target>', which this config does not declare. One writer per policy: the project writes the policy of the accounts it makes; drop the line, or declare the account here.` where `<section>` is `service account '<name>' act_as`, `service account '<name>' resource_roles.service_accounts`, or `principals (<member>) resource_roles.service_accounts` |
+| in the mode, `resource_roles.secrets` of a declared account names a secret ending `-env` | `project.accounts is project-owned: service account '<name>' resource_roles.secrets names secret '<secret>'. The project writes the policy of each <d>-env secret (one writer per policy); drop the line.` |
+| in the mode, `resource_roles`, its `service_accounts` or its `secrets` (of an account, or of a `principals` entry) is a list or any other value that is not a mapping | `project.accounts is project-owned: <section> must be a mapping, got <value!r>` where `<section>` is `service account '<name>' resource_roles`, `... resource_roles.service_accounts`, `... resource_roles.secrets`, or `principals (<member>) resource_roles` / `resource_roles.service_accounts` |
+| a config with `targets:` that also sets `project.accounts` at its top | `project.accounts is set at the top of a config with targets:, where it is not read. Set it under project: of each target.` (a key that is ignored without a word could leave a marked account to `--retire`) |
+
+The last row is checked by `provision.run` before any target and before any gcloud call, in every mode. A config without `targets:` is unchanged.
+
+A config that declares both accounts and writes `act_as: [pubsub-push]` on one of them still passes.
+
+**Order:** `validate()` calls `validate_retired` first, then these checks, in the order of the table (every `deployed_by` first, then every description, then the targets, then the `-env` secrets; a section that is not a mapping is refused where it is first read).
+
+**A leftover tombstone.** In the mode, an entry with `retire: true` whose account is live AND marked stops the run before any write of that target, in dry-run, apply, `--prune` and `--retire` ("before any write" holds per target: with several `targets:`, a target before it has already written when a later one stops; `--retire` checks every target before it deletes anything): the project has made this name again, and the retired entry would let prune remove its login link and act-as line and `--retire` delete it. Exit 1: `project.accounts is project-owned: service account '<name>' is retire: true, but a live account of that name is marked [project-owned]: the project has made this name again. Delete the retired entry from the config.` This needs the live list, so it runs in the preflight of the target, after the reachability read and before the first handler. It makes no read when the config has no retired entry. **An empty list is no evidence** (as in `_retired_and_unlisted`): when the list comes back empty and an entry is retired, the check reads each retired account with `iam service-accounts describe` (`--format=value(description)`, the description alone: with a second column a blank display name puts a tab first, `core.read` strips it, and the description reads as the display name) and judges the marker from that description; an answer of `''` (not found) is not marked, and a denied read exits, as everywhere else. Without this, an empty answer would read as "nothing is marked" and `--retire --apply` would delete the live account.
+
+`deployed_by` is refused because it would make a second writer, and because item 3 would leave its secret unaudited. The three target rules are refused for the same reason: they write the policy of an account the project makes. The engine does not judge account names: a rule such as "no account ending `-run`" belongs to the config repo's tests.
+
+**Names the code must use:** `PROJECT_OWNED = "project-owned"` and `PROJECT_OWNED_MARKER = "[project-owned] "`. The config repo's tests look for the first one, to prove the pinned engine knows the mode. An older engine ignores the key silently.
+
+**The marker.** An account is **marked** when its live description starts with exactly `[project-owned] `, one trailing space included, case-sensitive. The shared register workflows write the same prefix.
+
+**The account audit** (`_orphan_findings`, `:2222-2251`) lists accounts with `--format=json(email,description)` instead of `value(email)`. A missing description counts as empty. Who is known and who is excluded does not change. The answer is read like this, with the mode on or off:
+
+| Answer | Meaning |
+|---|---|
+| `''` (what `gout` returns for "Listed 0 items", `:47-55`) or `[]` | an empty list, never a parse failure. As today: `listed 0` if no declared account is live, else the "came back EMPTY" exit |
+| a JSON list | the accounts |
+| anything else: text that is not JSON, JSON that is not a list, or a list with an entry that is not an object or has no `email` | exits 1: `sa_audit: the live service-account list for <project> is not JSON` |
+
+For each account that is neither known nor excluded:
+
+| | Marked | Not marked |
+|---|---|---|
+| **Mode on** | project-made: not a finding | ORPHAN |
+| **Mode off** | ORPHAN, with a hint | ORPHAN, exactly as today |
+
+Mode on, clean (names sorted):
+
+```
+  ✓ project-made (3): api-deployer, api-run, worker-run; their policies are not examined here
+sa_audit: listed 13 live service account(s), 3 project-made, 0 project-role finding(s), 0 orphan(s)
+sa_audit: examined 9 service account(s), 0 undeclared binding(s)
+```
+
+With none yet, the first line is `  · project-made (0)`. **Order of the lines with the mode on:** the project-made line, then one project-role line per account and role, then one ORPHAN line per orphan, then the `listed` summary.
+
+**Project roles of a project-made account.** The register reads no project-level IAM, so this engine does. With the mode on and at least one project-made account, the audit reads the project's policy once (`projects get-iam-policy --format=json`) and reports every project-level role a project-made account holds, conditional bindings included, and every role given to a set of accounts: a member `principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount` is every service account of that project, so every project-made account holds the role (the set of any project is reported, one line per role, with the member written out). A policy that cannot be read exits 1 with `sa_audit: the project policy of <project> could not be read`; it never reads as "holds none". Unreadable means: not JSON, not an object, or `bindings` missing, `null`, empty or not a list of objects (a `members` that is not a list of strings is the same). A project always has a binding, so `{}` is a read that returned nothing. No read is made when there is no project-made account. One line per account and role, sorted by email then role, same style as the ORPHAN line:
+
+```
+  ✗ project-made SA api-run@my-project-staging.iam.gserviceaccount.com holds project role roles/editor, which no config grants: remove it; a project-made account may hold no project role
+::warning::sa_audit project-made SA api-run@my-project-staging.iam.gserviceaccount.com holds project role roles/editor, which no config grants: remove it; a project-made account may hold no project role
+```
+
+The text does not say "declare the account here": a declared account is written by this engine, and its next apply would overwrite the description and lose the marker, so the account would have two writers. For a set the line reads `project-made SA principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount holds project role <role>, which no config grants: remove it; a project-made account may hold no project role`.
+
+It is a finding of the same weight as an ORPHAN: printed in dry-run and apply, never failing them; it fails `--prune`, which removes nothing. The summary counts these lines (`N project-role finding(s)`), also when it is 0. The prefix of the finding is `project-made SA`.
+
+Mode on, not marked:
+
+```
+  ✗ ORPHAN stray: live but not declared, not retire: true, not marked [project-owned]
+::warning::sa_audit orphan SA stray (declare it, or mark it retire: true)
+```
+
+Mode off, marked:
+
+```
+  ✗ ORPHAN api-run: live but not declared, not retire: true, not in any deployed_by; marked [project-owned], but this config does not set project.accounts: project-owned
+::warning::sa_audit orphan SA api-run (marked [project-owned]: set project.accounts: project-owned if the project makes its own accounts; do not declare it here)
+```
+
+Every orphan finding keeps the prefix `orphan SA`, because the summary and the prune failure sort findings by it (`:2255`, `:2290`).
+
+**Dry-run and apply** print the same lines, and a finding never fails either: the audit only reads. Under `--prune` an ORPHAN fails the run as today, and so does a project-role finding; a project-made account as such never does.
+
+**What the counts mean.** `listed` = every live account of the project, Google's own included. `examined` = declared accounts whose policy was read. `project-made` = marked accounts, recognised by name and description only. This engine reads what a project-made account HOLDS on the project (the project-role lines above), not who may act as it. In place of that, the project runs its four register workflows every week in report-only mode: accounts, login links, who may act and deploy, secrets. Each fails on a line the register does not explain. So such a line shows within a week, not at the next run of this engine.
+
+**Known limits.**
+- The project-role check reads the policy of the project only. A role given through a `group:` member, at folder or organization level, or on a resource, is not read.
+- `resource_roles.secrets` of a declared account may not name a secret ending `-env` (refused by `validate()`), because the project writes those policies; the register's weekly secrets report is what shows any other secret binding.
+- The `repo-admin` account may edit descriptions, so it could mark a rogue account. The weekly report of the register's account workflow names every marked account missing from the register.
+- If a marked account is later declared here, the next apply overwrites its description and the marker is gone. One account has one owner.
+- `image_consumers` derives readers from `deployed_by` and `act_as` on `<d>-run` accounts. A consumer in this mode declares none, so only its Cloud Run agent is derived. Any other account that rolls a service there needs its own `foreign_members` line.
+- A derived identity cannot also get a hand-written writer line (item 4): a hand-written entry for a derived member exits "drop the hand-written entry". Item 4 cannot give a writer to an identity that `image_consumers` derives.
+- A writer line deleted from `foreign_members` without `revoke: true` stays live on the repository, and prune prints clean, because it touches only declared members. Withdraw it with `revoke: true`.
+
+### 3. The secret audit says it was skipped
+
+The expected policy of each `<d>-env` secret comes from `deployed_by` (`:2308-2319`). In the mode there is none, and "examined 0" alone would read like a clean result. The weekly report-only run of the project's secrets workflow takes over this check. With the mode on, the audit makes no gcloud call and prints:
+
+```
+  · skipped, project-owned: the project's own workflow writes and reports each <d>-env policy
+secret_audit: examined 0 secret(s), skipped, project-owned
+```
+
+Dry-run, apply and `--prune` print the same two lines under their usual header, with no `::warning::`, and the audit passes. Mode off: unchanged.
+
+### 4. A foreign account may push to one named repository
+
+`bootstrap/foreign-grantable-roles.txt` gains one line and one optional word:
+
+```
+roles/artifactregistry.reader
+roles/artifactregistry.writer repository-only
+```
+
+- `foreign_grantable_roles()` keeps its name and meaning: roles allowed on the whole project. It leaves `repository-only` lines out, so it still returns only the reader.
+- New `foreign_repository_roles()`: it calls `foreign_grantable_roles()` and adds the `repository-only` lines. It must call it, not read the first set again: the tests patch that function (`tests/test_foreign_members.py:68-82`).
+- Both functions read the file through one shared parser, so both exit on a line it cannot read.
+- **Item 7 (applies with or without the mode key).** The same parser refuses a role listed twice, whatever the words: `bootstrap/foreign-grantable-roles.txt: <role> is listed twice (lines <a> and <b>)`. Without it a role listed once bare and once `repository-only` would resolve to project-wide. The file holds no duplicate today.
+- `_derived_foreign_members` (`:1384`) still gets the first set: it derives readers only.
+- The file's header says its roles are granted "at PROJECT level". Change that to: "Roles a config may grant to ANOTHER project's service account: on the whole project, or, for a line ending `repository-only`, only on a named Artifact Registry repository". Say there too why the writer is listed: a staging pipeline pushes to the one registry.
+- Any other second word, or a third word, exits 1: `bootstrap/foreign-grantable-roles.txt: cannot read line '<line>'; write '<role>' or '<role> repository-only'`. `<line>` is the line without its `#` comment, stripped.
+
+**What enforces "never project-wide":** `_foreign_role_list` (`:1187-1208`), in the engine, at plan time. An entry's `roles` are checked against the first set, its `resource_roles` against the second. `_declared_foreign_members` runs that check in dry-run, apply and prune, before any write of this step. **IAM does not enforce it:** the config root's `grantable-roles.txt` may list the writer for a project's own accounts, and then the provisioner's IAM condition would accept a project-wide grant. That condition does not cover a repository's policy at all. The engine still asks for the role on both lists.
+
+```yaml
+foreign_members:
+  - member: serviceAccount:github-releaser@my-project-staging.iam.gserviceaccount.com
+    resource_roles:
+      artifact_repositories:
+        asia-southeast1/backend: [artifactregistry.writer]
+    reason: "staging builds each image once and pushes it to this project's registry"
+```
+
+| Case | Dry-run | Apply |
+|---|---|---|
+| writer on a repository, not held | `  ~ would   bind roles/artifactregistry.writer on repository asia-southeast1/backend → <member>` | `  +   bind roles/artifactregistry.writer on repository asia-southeast1/backend → <member>` |
+| already held | `  ✓   repository asia-southeast1/backend: roles/artifactregistry.writer → <member>` | same |
+| writer under `roles:` | exits 1, message below | same; this step writes nothing |
+| repository missing | exits 1, as today | same |
+
+Message: `foreign_members: <member> would be granted roles/artifactregistry.writer on the whole project; bootstrap/foreign-grantable-roles.txt allows it only on a named repository (resource_roles: artifact_repositories)`.
+
+- **Prune keeps its reach.** Its two uses of the list (`:1657`, `:1700`) stay on `foreign_grantable_roles()`, so the undeclared writer binding of a consumer identity that is neither derived nor declared any more is left alone, as today. An identity that is derived or declared now loses any repository binding this config does not list, the writer included, also as today. A hand-written writer line is withdrawn like any other: replace it with `revoke: true`, then run `--prune foreign_members`.
+- **What the role can do** (`gcloud iam roles describe roles/artifactregistry.writer`, read 2026-12-16): upload and download images, create tags and **move** them (`tags.update`). It has no delete on images, versions, tags or repositories; its only delete is `attachments.delete` (metadata attached to an image). So a holder cannot delete an image, but can point a tag at another one: deploy by digest.
+
+### Tests (red first)
+
+Named in the plan:
+- `test_principals_dry_run_would_bind_for_same_config_sa`
+- `test_principals_still_exits_for_undeclared_sa` (dry-run and apply)
+- `test_from_empty_dry_run_runs_every_handler` (reaches `secret_audit`)
+- `test_audit_counts_marked_account_as_project_made_when_opted_in`
+- `test_audit_flags_marked_account_without_opt_in`
+- `test_audit_flags_unmarked_account_when_opted_in`
+- `test_secret_audit_reports_skipped_when_project_owned` (report and prune; no gcloud call)
+- `test_foreign_writer_allowed_only_on_a_repository`
+
+Added by this spec:
+- `test_principals_apply_still_exits_when_a_declared_account_is_absent`
+- `test_accounts_mode_refuses_any_other_value`
+- `test_project_owned_refuses_deployed_by_and_a_marked_description`
+- `test_marker_needs_the_exact_prefix` (no trailing space, other case, marker mid-text: all ORPHAN)
+- `test_empty_account_list_is_empty_not_bad_json` (`''` and `[]`, mode on and off: `listed 0` when no declared account is live; today's EMPTY exit when one is)
+- `test_unreadable_account_list_exits` (text that is not JSON)
+- `test_project_made_account_does_not_fail_prune`
+- `test_foreign_role_file_refuses_an_unknown_word`
+- `test_prune_leaves_a_consumers_undeclared_writer_alone`
+
+Added by the review (2026-12-17):
+- `test_project_made_account_holding_a_project_role_is_a_finding` (report: printed, no failure; prune fails; conditional binding counted; unreadable policy exits; no read without a project-made account; summary count also at 0) in `tests/test_sa_orphans.py`
+- `test_mode_refuses_a_target_that_this_config_does_not_declare` (the three sections; the passing `act_as` case) in `tests/test_sa_orphans.py`
+- `test_a_live_marked_tombstone_stops_every_mode` (dry-run, apply, prune, retire; via `provision.run`) in `tests/test_sa_orphans.py`
+- `test_every_mode_refuses_a_bad_accounts_key_before_any_gcloud_call` (through `provision.run`) in `tests/test_sa_orphans.py`
+- `test_declared_or_retired_wins_over_the_marker` in `tests/test_sa_orphans.py`
+- `test_prune_keeps_a_derived_identitys_project_wide_writer` in `tests/test_image_consumers.py`
+- `test_foreign_role_file_refuses_a_duplicate_role`, and the repaired `test_derived_foreign_members_still_get_the_project_wide_set_only` (it must run the derivation) in `tests/test_foreign_members.py`
+- the description checks: leading white space, a non-string description
+
+Added by the second review (2026-12-17), all in `tests/test_sa_orphans.py`: `test_empty_account_list_does_not_hide_a_live_marked_tombstone`, `test_project_policy_shapes_that_are_not_a_policy_are_unreadable`, `test_account_set_holding_a_project_role_is_a_finding`, `test_role_finding_text_does_not_tell_the_operator_to_declare_the_account`, `test_a_project_role_shared_with_another_member_is_found`, `test_another_projects_account_of_the_same_name_is_not_reported`, `test_audit_summary_and_prune_failure_count_role_findings_apart`, `test_one_writer_check_covers_every_account`, `test_every_retired_entry_is_checked_for_a_marked_account`, `test_tombstone_stop_needs_the_mode`, `test_tombstone_check_reads_no_list_without_a_retired_entry`, `test_mode_refuses_an_env_secret_and_a_section_that_is_not_a_mapping`, `test_accounts_key_beside_targets_is_refused`. Added by the third review (same day), same file: `test_blank_display_name_does_not_hide_a_live_marked_tombstone`, `test_every_retired_entry_is_read_when_the_account_list_is_empty`, `test_the_marker_in_an_empty_list_fallback_needs_the_exact_prefix`, `test_only_a_service_account_set_is_an_account_set`, `test_a_bad_binding_after_a_good_one_is_unreadable`, `test_env_secret_rule_is_the_suffix_and_covers_every_secret`, `test_accounts_key_beside_targets_is_refused_whatever_its_value`. The guard against a real cloud CLI (fourth review, same day) is the module `tests/_no_cloud_cli.py`, which every test file imports first: `make tests` starts each file as a plain script and never loads `conftest.py`, so a guard in `conftest.py` alone was missing exactly where CI runs. `tests/test_no_real_cloud_cli.py` holds its tests and one that fails when a test file does not import it. **Stopped:** `subprocess.run`, `call`, `check_call`, `check_output` and `Popen` (also imported by name after the guard loads) with gcloud, kubectl, gsutil, bq, gh, docker, helm, terraform, aws or az, by bare name or any path, with an AssertionError before the process starts; and, through failing stubs for the same names first on PATH (`tests/stubbin/`, exit 97), `shell=True`, `os.system`, `os.popen`, `subprocess.getoutput`, `os.spawnlp`, `bash -c`, `env <cli>` and child processes that keep PATH. **Not stopped:** a program that resets PATH itself, an absolute path started through a shell or a child that resets PATH, a CLI not in the list, `Popen` imported by name before the guard loads, and the bootstrap-script tests, which start bash scripts and rely on their own stubs on PATH. `scripts/test_check_secrets.py` is outside `tests/` and not covered. The guard's own test puts marker-writing stubs first on PATH, so it is harmless when the guard is missing.
+
+**Where the new tests go**
+
+| File | Tests |
+|---|---|
+| `tests/test_engine.py` | the three on `principals`, and `test_from_empty_dry_run_runs_every_handler` |
+| `tests/test_sa_orphans.py` | the account audit, the marker, the account list, and the two on `validate()` |
+| `tests/test_secret_audit.py` | the secret audit |
+| `tests/test_foreign_members.py` | the writer and the role file |
+| `tests/test_image_consumers.py` | `test_prune_leaves_a_consumers_undeclared_writer_alone` |
+
+**Existing tests that change**
+- `test_principals_absent_target_sa_fails_loud` (`tests/test_engine.py:1339`) breaks: its config declares `log-reader`, and it expects an exit in a dry-run. Its config drops the `service_accounts` entry, so it covers the undeclared account. The declared case is the new `test_principals_dry_run_would_bind_for_same_config_sa`.
+- `test_engine_foreign_list_is_seeded_with_exactly_image_read` stays green; extend it to pin `foreign_repository_roles()` to exactly the reader and the writer.
+
+**Account-list stubs** must answer in the format the call asks for (the 2026-12-09 RCA on `value(name)`): `value(email)` is still used by `_listed_sa_emails`, so a stub may need both.
+
+| Stub | Change |
+|---|---|
+| `tests/_retire_fakes.py`, `model_gout` | answers JSON when asked for JSON; it has no descriptions today and needs a way to set one |
+| `tests/test_sa_orphans.py`, `test_live_declared_sa_with_unreadable_policy_and_nothing_examined_still_fails` | its list is the plain text `keeper@x\napi-run@x`; give it as JSON, or the run stops at "is not JSON" before "examined 0 service accounts" |
+| `tests/test_repo_links.py` | two stubs: `_with_live_list` (`:78`), also used by `tests/test_service_agents.py`, and the local `reads` at `:430` |
+| `tests/test_human_managed.py:32` | returns the bare email for every list call |
+| `tests/test_wif_prune.py:46`, `tests/test_retired_soft_deleted.py`, `tests/test_stray_roles.py` | none: the first asks for `value(email)` only, the other two use the shared fake |
+
+**Docs in the same change**
+- `README.md`: `principals`, `foreign_members`, the new key, the orphan rule.
+- `AGENTS.md`: both audits, `foreign_members`, and the bullet "One writer per service-account policy" (`:83-92`). It says the project's own automation writes only `<deployable>-deployer` accounts. Add: "With `project.accounts: project-owned` it also makes and writes the `<deployable>-run` accounts; this config declares none of them."
+- The header of `bootstrap/foreign-grantable-roles.txt` (item 4).
+- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run."
+
+**All files of this change:** `engine/providers/gcp.py`, `bootstrap/foreign-grantable-roles.txt`, `README.md`, `AGENTS.md`, `DECISIONS.md` (that one line only), `tests/_retire_fakes.py`, and in `tests/`: `test_engine.py`, `test_sa_orphans.py`, `test_secret_audit.py`, `test_foreign_members.py`, `test_image_consumers.py`, `test_repo_links.py`, `test_human_managed.py`.
+
+**Alternatives rejected.**
+- *Switch the orphan check off in the mode:* a hand-made account would then go unseen.
+- *List the project's accounts in this config:* two owners for one list.
+- *A second role file for repositories:* two lists to keep apart; one word on the line shows the limit where the role is added.
+- *Let the staging pipeline log in as the other project's build account:* that account can deploy there.
 
 ## 2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan
 
@@ -170,6 +430,8 @@ is existing behaviour, not changed here. Pub/Sub foreign grants stay out of scop
 - *Prevention:* `tests/test_retired_soft_deleted.py` runs the real `gout` with GCP's soft-deleted error text (`_retire_fakes.SOFT_DELETED_ERR`). It failed 5/8 before the fix; the `prune act_as`, whole-registry and empty-list tests added after review failed 3/11 the same way. It runs every pruner in registry order, because a crash in an early pruner hides whether a later one is fixed. Its negatives pin that a listed SA's denied read, and a non-retired SA's, still exit.
 
 **Alternatives.** Add PERMISSION_DENIED (or "may not exist") to `_ABSENT_MARKERS`: that would hide real permission faults on every read. Treat a denied read of a retired SA as deleted: that cannot tell a soft-deleted SA from a live one the identity cannot read, which matters to `retire_check`. Apply the list rule to non-retired SAs too: such an SA cannot be re-created for 30 days anyway, so a crash is the honest signal.
+
+**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run.
 
 ## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
 

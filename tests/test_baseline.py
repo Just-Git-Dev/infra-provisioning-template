@@ -4,6 +4,7 @@ Same seam as test_repo_links.py: a recording gcloud stub plus scripted reads. Dr
 core.DRY = True so `~ would` lines are what is asserted; the 'never removes' tests run in apply
 mode against every call that would really reach gcloud.
 """
+import _no_cloud_cli  # noqa: F401  (no test starts a real cloud CLI; tests/_no_cloud_cli.py)
 import datetime
 import os
 import re
