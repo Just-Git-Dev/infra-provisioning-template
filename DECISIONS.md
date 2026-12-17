@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-44 entries. Newest first.
+45 entries. Newest first.
 
+- `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
 - [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
 - [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
 - [2026-12-11 — Every pip install is hash-locked](#2026-12-11--every-pip-install-is-hash-locked)
@@ -51,6 +52,24 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-17 — A missing service account reads as missing (v1.19.1)
+
+**Symptom.** The first dry-run of a new project stopped partway with `PERMISSION_DENIED ... (or it may not exist)` on an account it was about to create.
+
+**Root cause.** For an account that does not exist, `describe` and `get-iam-policy` answer NOT_FOUND or PERMISSION_DENIED at random, about half each, for the project Owner too (measured 2026-12-17, read-only). The entry of 2026-12-08 said a never-created account always gives NOT_FOUND: that was wrong. A live account answered correctly in all 14 reads measured, and `service-accounts list` was steady. The engine stops on a denied read, so a run with several new accounts almost never finished.
+
+**Decision.** A denied read of ONE service account is settled by the account list of its project (`sa_gout`; the rule is in the README). In the list: a real permission fault, stop. Not in a list that holds others: missing. An empty list is no evidence, so the read is asked again, 10 times at most. An account created in this run is never read as missing on a DENIED answer: the list is not used for it, the read is asked again on the bind-retry schedule (90 s), and the first answer that is not denied is used. A NOT_FOUND among them reads as missing, as it did before; `_describe_created` and the bind retry add their own waits, so the total can be longer than 90 s. We chose to correct the text rather than make the code ignore NOT_FOUND for created accounts, because those two places already own that wait.
+
+**This reverses the 2026-12-08 rule** that a declared account that vanishes stays fail-loud (and the same sentence in the v1.19.0 spec and the correction of 2026-12-17, now marked superseded). A declared, not-retired account that is gone and whose read is denied used to stop `--prune` and `sa_audit`; it now reads as missing. Effect: both go on, as they already did when the answer was NOT_FOUND. Only `sa_audit` prints `no readable policy (SA absent?)`; `--prune --only act_as`, `wif` or `service_accounts` says nothing about the account, and a dry-run shows `would create`. The audit does not turn it into a finding in this release (a maintainer's choice, not put to the owner); it is open in `TODO.md`. Measured by the reviewer, 60 stubbed runs each with one declared account deleted by hand: `--prune --only sa_audit` stopped 42 of 60 before and 0 of 60 now. The next apply makes the account again, as a new identity with none of the old roles.
+
+**Known limit.** On an empty list, ten denied answers in a row stop a good run (about 6 of 400 stubbed dry-runs at 29 reads each); a re-run clears it. A list call that fails with NOT_FOUND is not an empty list: the run stops showing both errors.
+
+**Alternative rejected.** PERMISSION_DENIED as a general "absent" text: it would hide real permission faults on every other read.
+
+**Why it was not caught.** The test stubs always answered NOT_FOUND for a missing account, because the entry of 2026-12-08 said so.
+
+**Prevention.** A dry-run test with several missing accounts and both answers mixed must give the same plan as NOT_FOUND alone.
 
 ## 2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)
 
@@ -301,7 +320,7 @@ Added by the second review (2026-12-17), all in `tests/test_sa_orphans.py`: `tes
 - `README.md`: `principals`, `foreign_members`, the new key, the orphan rule.
 - `AGENTS.md`: both audits, `foreign_members`, and the bullet "One writer per service-account policy" (`:83-92`). It says the project's own automation writes only `<deployable>-deployer` accounts. Add: "With `project.accounts: project-owned` it also makes and writes the `<deployable>-run` accounts; this config declares none of them."
 - The header of `bootstrap/foreign-grantable-roles.txt` (item 4).
-- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run."
+- This file, the entry of 2026-12-08 on retired accounts, which says under "Alternatives" that a deleted account "cannot be re-created for 30 days anyway". Leave that text and add one line below it: "**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run." *(Superseded by the entry of 2026-12-17, v1.19.1: that last sentence no longer holds.)*
 
 **All files of this change:** `engine/providers/gcp.py`, `bootstrap/foreign-grantable-roles.txt`, `README.md`, `AGENTS.md`, `DECISIONS.md` (that one line only), `tests/_retire_fakes.py`, and in `tests/`: `test_engine.py`, `test_sa_orphans.py`, `test_secret_audit.py`, `test_foreign_members.py`, `test_image_consumers.py`, `test_repo_links.py`, `test_human_managed.py`.
 
@@ -431,7 +450,7 @@ is existing behaviour, not changed here. Pub/Sub foreign grants stay out of scop
 
 **Alternatives.** Add PERMISSION_DENIED (or "may not exist") to `_ABSENT_MARKERS`: that would hide real permission faults on every read. Treat a denied read of a retired SA as deleted: that cannot tell a soft-deleted SA from a live one the identity cannot read, which matters to `retire_check`. Apply the list rule to non-retired SAs too: such an SA cannot be re-created for 30 days anyway, so a crash is the honest signal.
 
-**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run.
+**Correction (2026-12-17):** Google lets a deleted account's name be used again at once. The new account is a new identity and has none of the old roles. The decision stands: a denied read of an account that is not retired still stops the run. *(Superseded by the entry of 2026-12-17, v1.19.1: that last sentence no longer holds.)*
 
 ## 2026-12-07 — A bind that races the creation of its service account is retried (90 s, this-run SAs only)
 

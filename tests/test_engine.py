@@ -1685,11 +1685,11 @@ def test_describe_give_up_says_it_waited():
         {"name": "tgt"}]}
     st = _race_run([P.ensure_service_accounts, P.ensure_resource_roles], cfg, lag={sa: 99})
     assert st["sleeps"] == [2, 4, 8, 16, 30, 30], st["sleeps"]
-    assert st["exit"] and f"waited 90 s for {sa} to appear" in st["exit"], st["exit"]
+    assert st["exit"] and f"waited at least 90 s for {sa} to appear" in st["exit"], st["exit"]
     cfg = _principals_cfg()
     st = _race_run([P.ensure_service_accounts, P.ensure_principals], cfg,
                    lag={"log-reader@p.iam.gserviceaccount.com": 99})
-    assert st["exit"] and "waited 90 s for log-reader@p.iam.gserviceaccount.com to appear" in st["exit"], st["exit"]
+    assert st["exit"] and "waited at least 90 s for log-reader@p.iam.gserviceaccount.com to appear" in st["exit"], st["exit"]
 
 
 def test_act_as_bind_retried_with_two_new_sas():

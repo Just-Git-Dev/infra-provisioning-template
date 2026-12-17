@@ -124,22 +124,95 @@ def bind(args, project, describe):
 
 
 def _describe_created(args, email):
-    """`gout(args)` for the describe of a resource that is an SA; while it reads absent and the SA was
+    """`sa_gout(args)` for the describe of a resource that is an SA; while it reads absent and the SA was
     created this run, wait and look again (same schedule). Returns the last read ('' if still absent)."""
-    out = gout(args)
+    out = sa_gout(args)
     for n, wait in enumerate(_BACKOFF, 1):
         if out or email not in _CREATED:
             break
         c("skip", f"{email} not visible yet; retry {n}/{len(_BACKOFF)} in {wait}s")
         _sleep(wait)
-        out = gout(args)
+        out = sa_gout(args)
     return out
+
+
+# ── a missing service account answers NOT_FOUND or PERMISSION_DENIED, at random ──────────────────
+# Measured live 2026-12-17 (read-only, as project Owner): `describe` / `get-iam-policy` of an account
+# that does not exist, never created or deleted, say NOT_FOUND about half the time and PERMISSION_DENIED
+# "(or it may not exist)" the rest; a live account answered correctly in all 14 reads, and `list` was steady. So a
+# denied read of ONE service account is settled by the project's account list (README, "A missing
+# service account ..."). `gout` and `_ABSENT_MARKERS` are unchanged: PERMISSION_DENIED is never a
+# general "absent" text, and a denied read of anything that is not a service account stays a hard stop.
+_SA_DOMAIN = ".iam.gserviceaccount.com"
+_SA_READS = ("describe", "get-iam-policy")
+_DENIED_READS = 10                      # the same read, at most this many times in all, on an empty list
+
+
+def _single_sa(args):
+    """The email when `args` read ONE project-made service account (`iam service-accounts describe |
+    get-iam-policy <email> ...`), else None. A default or Google-managed account is not in the project's
+    list, so for it a denied read stops (or never reaches the list at all)."""
+    if (args[:2] == ["iam", "service-accounts"] and len(args) > 3 and args[2] in _SA_READS
+            and args[3].endswith(_SA_DOMAIN) and "@" in args[3]):
+        return args[3]
+    return None
+
+
+def sa_gout(args, project=None):
+    """`gout(args, project)`, except that a PERMISSION_DENIED read of one service account is decided by
+    the account list of the project it lives in:
+      in the list -> a real permission fault: exit with the original error;
+      list not empty, account not in it -> missing: '' (as NOT_FOUND reads);
+      list empty (exit 0, nothing) -> no evidence: ask the same read again, at most 10 reads in all,
+        NOT_FOUND = missing, a good answer is used, all denied = exit with the original error;
+      list unreadable -> exit showing both errors.
+    An account created in THIS run is never read as missing on a DENIED answer (its propagation lag
+    would drop a check or create it twice): the list is not used for it; the read is asked again on the
+    bind-retry schedule (up to 90 s of waiting) and the first answer that is not denied is used, a
+    NOT_FOUND included, which reads as missing exactly as it did before (the callers that wait for a
+    new account, `_describe_created` and the bind retry, add their own waits, so the total can be longer).
+    Still denied after the schedule: exit with the original error. Any other error is a hard stop."""
+    em = _single_sa(args)
+    try:
+        return gout(args, project)
+    except core.ReadFailed as e:
+        if em is None or "PERMISSION_DENIED" not in e.stderr:
+            raise
+        denied = e
+    if em in _CREATED:
+        for n, wait in enumerate(_BACKOFF, 1):
+            c("skip", f"{em}: read denied, created this run; retry {n}/{len(_BACKOFF)} in {wait}s")
+            _sleep(wait)
+            try:
+                return gout(args, project)
+            except core.ReadFailed as e:
+                if "PERMISSION_DENIED" not in e.stderr:
+                    raise
+        raise denied
+    home = em.rpartition("@")[2][:-len(_SA_DOMAIN)]     # the project the account lives in
+    try:
+        listed = _listed_sa_emails(home, strict=True)    # read fresh: never kept from before a create
+    except SystemExit as le:
+        sys.exit(f"{denied.code}\n\nand the service-account list of {home} could not be read to "
+                 f"settle it:\n{le.code}")
+    if em in listed:
+        raise denied
+    if listed:
+        return ""
+    for _ in range(_DENIED_READS - 1):                   # the first read was one of the ten
+        try:
+            return gout(args, project)
+        except core.ReadFailed as e:
+            if "PERMISSION_DENIED" not in e.stderr:
+                raise
+    raise denied
 
 
 def _waited_note(email):
     """Suffix for the 'does not exist' exit after a describe that was retried, so the message is not
     mistaken for an instant failure."""
-    return f" (waited {sum(_BACKOFF)} s for {email} to appear: it was created this run)" if email in _CREATED else ""
+    return (f" (waited at least {sum(_BACKOFF)} s for {email} to appear: it was created this run)"
+            if email in _CREATED else "")
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -185,7 +258,7 @@ def sa_has_role(project, email, role):
 
 
 def sa_has_member(project, email, role, member):
-    out = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
+    out = sa_gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                 "--flatten=bindings[].members",
                 f"--filter=bindings.role={role} AND bindings.members={member}",
                 "--format=value(bindings.role)"])
@@ -216,7 +289,7 @@ def sa_project_bindings(project, email):
 
 def sa_user_members(project, email):
     """All members holding roles/iam.serviceAccountUser ON this SA (i.e. who may act as it)."""
-    out = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
+    out = sa_gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                 "--flatten=bindings[].members",
                 "--filter=bindings.role=roles/iam.serviceAccountUser",
                 "--format=value(bindings.members)"])
@@ -225,7 +298,7 @@ def sa_user_members(project, email):
 
 def sa_wif_members(project, email):
     """All members holding roles/iam.workloadIdentityUser ON this SA (who may impersonate it via WIF)."""
-    out = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
+    out = sa_gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                 "--flatten=bindings[].members",
                 "--filter=bindings.role=roles/iam.workloadIdentityUser",
                 "--format=value(bindings.members)"])
@@ -349,16 +422,25 @@ def _retired(sa):
     return sa.get("retire") is True
 
 
-def _listed_sa_emails(project):
+def _listed_sa_emails(project, strict=False):
     """Emails `iam service-accounts list` returns for the project (fail-loud read).
 
     A `retire: true` SA that is NOT listed is deleted: callers report or skip it and never read it.
-    GCP answers `describe` / `get-iam-policy` on a just-deleted (soft-deleted, 30-day undelete
-    window) SA with PERMISSION_DENIED "(or it may not exist)", for every caller, Owner included, and
-    PERMISSION_DENIED is deliberately not an absent marker (DECISIONS 2026-12-08). Only retired SAs
-    use this: a declared live SA that vanishes stays fail-loud."""
-    return {e for e in gout(["iam", "service-accounts", "list", "--format=value(email)"],
-                            project).splitlines() if e}
+    GCP answers `describe` / `get-iam-policy` on a missing SA with NOT_FOUND or, at random,
+    PERMISSION_DENIED "(or it may not exist)", for every caller, Owner included: a just-deleted
+    (soft-deleted, 30-day window) SA does it, and so does one that was NEVER created (measured
+    2026-12-17). PERMISSION_DENIED is deliberately not an absent marker (DECISIONS 2026-12-08);
+    `sa_gout` settles a denied read of one SA with this list. A retired SA that is not listed is
+    skipped without a read (`_retired_and_unlisted`).
+
+    `strict=True` (used by `sa_gout`): no failure of the list call reads as an empty list, whatever its
+    text (a NOT_FOUND from `list` is not "no accounts"); only exit 0 with nothing printed is empty."""
+    args = ["iam", "service-accounts", "list", "--format=value(email)"]
+    if strict:
+        out = core.read(lambda: gcloud(args, project=project, check=True).stdout, (), label=" ".join(args))
+    else:
+        out = gout(args, project)
+    return {e for e in out.splitlines() if e}
 
 
 def _retired_and_unlisted(sa, project, listed):
@@ -366,7 +448,7 @@ def _retired_and_unlisted(sa, project, listed):
     cache (`[None]` at the call site) so the list is read at most once, and only if a retired SA
     is met. An EMPTY list is no evidence (`Listed 0 items` exits 0 and reads as ''): it returns
     False, so the caller's own per-SA read decides as before (NOT_FOUND = absent, a denied read
-    exits). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
+    is settled by `sa_gout`). Otherwise a bad list would make a LIVE retired SA read as deleted and keep its grants."""
     if not _retired(sa):
         return False
     if listed[0] is None:
@@ -426,7 +508,7 @@ def ensure_service_accounts(cfg, project):
         # requested delimiter never matched, every SA compared as drifted, and the reconcile
         # rewrote the same metadata on every single apply. displayName cannot contain a tab;
         # partitioning on the FIRST one keeps any tab inside a description with the description.
-        live = gout(["iam", "service-accounts", "describe", email,
+        live = sa_gout(["iam", "service-accounts", "describe", email,
                      "--format=value(displayName,description)"], project)
         if live:
             # RECONCILE, don't just create. Metadata used to be written at create only, so a
@@ -564,7 +646,7 @@ def ensure_act_as(cfg, project):
             target, member = sa_email(sa["name"], project), f"serviceAccount:{sa_email(d, project)}"
             # A bind naming a missing SA fails mid-apply (aborting every later handler) and a
             # dry-run would only print "would bind": refuse in BOTH modes (F6 makes the deployers).
-            if not gout(["iam", "service-accounts", "describe", sa_email(d, project),
+            if not sa_gout(["iam", "service-accounts", "describe", sa_email(d, project),
                          "--format=value(email)"], project):
                 sys.exit(f"deployed_by: deployer {d} absent in {project}: run F6 (repos-sa) first")
             if sa_has_member(project, target, "roles/iam.serviceAccountUser", member):
@@ -896,7 +978,7 @@ def resource_policy(kind, ref, project):
         "--flatten=bindings[].members",
         "--format=csv[no-heading](bindings.role,bindings.members)"]
     pairs = []
-    for line in gout(args).splitlines():
+    for line in sa_gout(args).splitlines():
         if line.strip(" ,"):   # an unbound resource prints a bare `,` (seen on GAR repos)
             role, member = line.split(",", 1)
             pairs.append((role.strip(), member.strip()))
@@ -1578,7 +1660,7 @@ def _ensure_foreign_bindings(declared, project):
     for member, _roles, _revoke, resources in declared:
         for kind, name, ref, _rroles in resources:
             spec = _RESOURCE_KINDS[kind]
-            if (kind, name) not in checked and not gout(spec["args"]("describe", ref, project)):
+            if (kind, name) not in checked and not sa_gout(spec["args"]("describe", ref, project)):
                 raise SystemExit(
                     f"foreign_members: {member}: {spec['noun']} {name!r} does not exist in "
                     f"{project}. It is app-owned — create it first; the engine binds on "
@@ -1612,7 +1694,7 @@ def _resource_bindings(kind, ref, project):
     """Live (role, member, condition expression|None) on one resource. Unlike resource_policy()
     it keeps conditions: gcloud refuses a non-interactive add/remove without `--condition` on a
     policy that holds any conditional binding, and a conditional grant is not engine-owned."""
-    raw = gout(_RESOURCE_KINDS[kind]["args"]("get-iam-policy", ref, project) + ["--format=json"])
+    raw = sa_gout(_RESOURCE_KINDS[kind]["args"]("get-iam-policy", ref, project) + ["--format=json"])
     out = []
     for b in (json.loads(raw).get("bindings") if raw else None) or []:
         cond = (b.get("condition") or {}).get("expression")
@@ -2180,7 +2262,7 @@ def _live_declared_sas(cfg, project):
     audit reads this itself: a `--prune` run and `--only sa_audit` run no step that creates SAs,
     so nothing else can say whether a declared SA exists yet. A new project has none live."""
     return [sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)
-            and gout(["iam", "service-accounts", "describe", sa_email(sa["name"], project),
+            and sa_gout(["iam", "service-accounts", "describe", sa_email(sa["name"], project),
                       "--format=value(email)"], project)]
 
 
@@ -2204,7 +2286,7 @@ def _sa_audit_findings(cfg, project, strict=True, live=None):
         if _retired_and_unlisted(sa, project, listed):
             c("ok", f"{sa['name']}: deleted, drop the entry")
             continue
-        raw = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
+        raw = sa_gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                     "--format=json"], project)
         if not raw:
             if _retired(sa):
@@ -2617,7 +2699,7 @@ def prune_wif(cfg, project):
         n_sas += 1
         # The JSON policy, not the flattened member list: it keeps conditions. The engine writes
         # only UNconditional members, so a conditional binding is reported and kept.
-        raw = gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
+        raw = sa_gout(["iam", "service-accounts", "get-iam-policy", email, "--project", project,
                     "--format=json"], project)
         for b in (json.loads(raw).get("bindings") if raw else None) or []:
             if b.get("role") != wif_user:
@@ -2684,7 +2766,7 @@ def retire_check(cfg, project):
         name, email = sa["name"], sa_email(sa["name"], project)
         if name == PROVISIONER_SA or email == anchor:
             sys.exit(f"retire refused: {email} is the provisioner identity")
-        if _retired_and_unlisted(sa, project, listed) or not gout(["iam", "service-accounts", "describe", email, "--format=value(email)"], project):
+        if _retired_and_unlisted(sa, project, listed) or not sa_gout(["iam", "service-accounts", "describe", email, "--format=value(email)"], project):
             c("ok", f"{name}: deleted, drop the entry")
             continue
         roles = sa_project_roles(project, email)
@@ -2825,7 +2907,7 @@ def _refuse_remade_tombstones(cfg, project):
         # An empty list is no evidence (see _retired_and_unlisted): read each retired account itself.
         marked = set()
         for name in retired:
-            live = gout(["iam", "service-accounts", "describe", sa_email(name, project),
+            live = sa_gout(["iam", "service-accounts", "describe", sa_email(name, project),
                          "--format=value(description)"], project)   # the description ALONE: a blank
             # display name would put a leading tab first, and core.read strips it (a column shift)
             if live.startswith(PROJECT_OWNED_MARKER):
