@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-50 entries. Newest first.
+51 entries. Newest first.
 
+- [2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over](#2026-12-29--review-fixes-check-names-before-the-first-write-and-check-the-derived-deployer-before-a-hand-over)
 - [2026-12-29 — A baseline KMS key names the accounts that use it (used_by)](#2026-12-29--a-baseline-kms-key-names-the-accounts-that-use-it-used_by)
 - [2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes](#2026-12-29--prune-removes-project-roles-of-project-made-accounts-a-dry-runs-audit-leaves-out-what-the-same-run-removes)
 - [2026-12-29 — The engine writes the project-owned marker once, on a hand-over](#2026-12-29--the-engine-writes-the-project-owned-marker-once-on-a-hand-over)
@@ -57,6 +58,18 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over
+
+**Symptom** (found in review, before any release). A hand-over could mark a shared account named in `deployed_by`; a missing hand-over account or unknown `used_by` name stopped a run after it had already written; a key whose last name was removed was never looked at.
+
+**Root cause.** The `deployed_by` shape rule ran in `act_as`, after `service_accounts` had written; existence checks sat next to each write; the holder check looped over keys with `used_by` only.
+
+**Why it was not caught.** Each step was tested alone, not a whole run with a bad entry, and no test removed a name completely.
+
+**Fix.** `validate` applies the deployer rule; `preflight` checks hand-over accounts and `used_by` names (no new read for a config without either); every baseline key is checked while any key carries `used_by`. The top-level `account_set_roles` beside `targets:` is refused.
+
+**Prevention.** Tests run `provision.run` and assert zero mutating calls for each refusal. Known limit: after the last `used_by` in a config is removed, nothing is read.
 
 ## 2026-12-29 — A baseline KMS key names the accounts that use it (used_by)
 
