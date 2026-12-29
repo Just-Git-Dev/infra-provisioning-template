@@ -39,6 +39,10 @@ targets:
     #   service_account: infra-provisioner-fleet@your-host-project.iam.gserviceaccount.com
     #   scope: organizations/000000000000     # or folders/000000000000
 
+    # baseline:                        # a KMS key may name the accounts that use it
+    #   apis: [cloudkms.googleapis.com]   # plus the required ones, see the README
+    #   kms: [{ id: asia-southeast1/your-ring/your-key, used_by: [your-app-run] }]
+
     service_accounts:
       - name: github-releaser
         description: "CI releaser — build + deploy (owner: platform)"

@@ -130,6 +130,19 @@ service_accounts:
 - To take it back, set `handover: withdrawn`, apply, then drop the keys. Deleting the keys of a marked
   account stops the run.
 
+### `used_by` — the accounts that use a baseline KMS key
+
+```yaml
+baseline:
+  kms:
+    - id: asia-southeast1/your-ring/your-key
+      used_by: [payments-api-run]
+```
+
+Each named account gets `roles/cloudkms.cryptoKeyEncrypterDecrypter` on that key. A name must be declared in
+`service_accounts` (not retired) or be a live account marked `[project-owned]`. It only adds: a holder nothing
+names is reported with a warning and removed by a person.
+
 ### `capability:<name>` — one friendly name for a SET of roles
 
 A capability is an alias for the roles some job actually needs. `capability:observability-read`

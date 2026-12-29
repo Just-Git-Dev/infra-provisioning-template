@@ -57,6 +57,9 @@ which pins a **full commit SHA**, not `@v1`.
   the `deployed_by` account. A marked account under an entry without `handover` (mode off) stops the run,
   so the way back is `withdrawn`, apply, then drop the keys. Grants, audits and pruners read the entry as
   before. `tests/fixtures/handover-cases.json` is shared with the register workflows; do not edit it alone.
+- **A baseline KMS key names who uses it** (`used_by` on the `baseline.kms` mapping): each name gets
+  `roles/cloudkms.cryptoKeyEncrypterDecrypter`, bound by `resource_roles` (after the accounts exist). A
+  name must be a declared, not-retired account or a live marked one. Adds only; taking a name out warns.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a

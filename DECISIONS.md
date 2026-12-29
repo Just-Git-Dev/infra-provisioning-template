@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-49 entries. Newest first.
+50 entries. Newest first.
 
+- [2026-12-29 — A baseline KMS key names the accounts that use it (used_by)](#2026-12-29--a-baseline-kms-key-names-the-accounts-that-use-it-used_by)
 - [2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes](#2026-12-29--prune-removes-project-roles-of-project-made-accounts-a-dry-runs-audit-leaves-out-what-the-same-run-removes)
 - [2026-12-29 — The engine writes the project-owned marker once, on a hand-over](#2026-12-29--the-engine-writes-the-project-owned-marker-once-on-a-hand-over)
 - [2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named](#2026-12-29--a-read-only-audit-of-cloud-run-job-access-lists-that-runs-only-when-named)
@@ -56,6 +57,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — A baseline KMS key names the accounts that use it (used_by)
+
+**Context.** An account that uses a key had to be declared here with `resource_roles.kms_keys`, which an account the project makes itself is not.
+
+**Decision.** `used_by` on the key binds the encrypt and decrypt role, in the `resource_roles` step: `baseline` runs before a declared account exists. The pruner counts the line as declared. It only adds; a holder nothing names is a warning.
+
+**Alternative rejected.** A pruner for this one line: a person removes it.
 
 ## 2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes
 

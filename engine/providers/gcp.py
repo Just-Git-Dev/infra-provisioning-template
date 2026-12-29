@@ -1207,7 +1207,8 @@ def resource_policy(kind, ref, project):
 def ensure_resource_roles(cfg, project):
     print("resource_roles:")
     declared = _declared_resource_roles(cfg, project)
-    if not declared:
+    used_by = _kms_used_by(cfg)
+    if not declared and not used_by:
         c("skip", "no resource_roles declared")
         return
     for sa_name, kind, name, ref, roles in declared:
@@ -1239,6 +1240,49 @@ def ensure_resource_roles(cfg, project):
                 bind(spec["args"]("add-iam-policy-binding", ref, project) +
                    [f"--member={member}", f"--role={role}"],
                    project, f"  bind {role} on {spec['noun']} {name} → {sa_name}")
+    if used_by:
+        _ensure_kms_used_by(cfg, project, used_by, declared)
+
+
+def _ensure_kms_used_by(cfg, project, used_by, declared):
+    """Bind KMS_USER_ROLE for every `used_by` name, and warn about a holder of this project that
+    nothing names. Every name is checked before the first bind."""
+    ours = {sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
+    accounts = None
+    for kid, names in used_by.items():
+        for name in names:
+            if name in ours:
+                continue
+            accounts = dict(_account_list(project)) if accounts is None else accounts
+            if not accounts.get(sa_email(name, project), "").startswith(PROJECT_OWNED_MARKER):
+                sys.exit(f"baseline: kms {kid} used_by names {name!r}, which is neither declared in "
+                         f"service_accounts nor a live account marked [project-owned]")
+    spec = _RESOURCE_KINDS["kms_keys"]
+    for kid, names in used_by.items():
+        ref = spec["ref"](kid, project)
+        live = _describe_created(spec["args"]("describe", ref, project), ref)
+        if not live and not core.DRY:
+            raise SystemExit(f"resource_roles: {spec['noun']} {kid!r} does not exist in {project}."
+                             + _waited_note(ref))
+        # not live in a dry run: the baseline step of THIS run creates it, so plan the bind
+        holders = {m for r, m in resource_policy("kms_keys", ref, project)
+                   if r == KMS_USER_ROLE} if live else set()
+        require_role_exists(KMS_USER_ROLE)
+        for name in names:
+            member = f"serviceAccount:{sa_email(name, project)}"
+            if member in holders:
+                c("ok", f"  KMS key {kid}: {KMS_USER_ROLE} → {name} (baseline used_by)")
+            else:
+                bind(spec["args"]("add-iam-policy-binding", ref, project)
+                     + [f"--member={member}", f"--role={KMS_USER_ROLE}"], project,
+                     f"  bind {KMS_USER_ROLE} on KMS key {kid} → {name} (baseline used_by)")
+        named = {f"serviceAccount:{sa_email(n, project)}" for n in names}
+        named |= {f"serviceAccount:{sa_email(sa_name, project)}"
+                  for sa_name, kind, res, _ref, _roles in declared if (kind, res) == ("kms_keys", kid)}
+        for member in sorted(holders - named):
+            if member.startswith("serviceAccount:") and member.endswith(f"@{project}.iam.gserviceaccount.com"):
+                print(f"::warning::resource_roles: KMS key {kid}: {member} holds {KMS_USER_ROLE} but no "
+                      f"used_by or kms_keys line names it (never removed here; a person removes it)")
 
 
 def prune_resource_roles(cfg, project):
@@ -1262,6 +1306,9 @@ def prune_resource_roles(cfg, project):
     owned = {sa_email(sa["name"], project) for sa in cfg.get("service_accounts", [])}
     wanted = {(kind, name, role, f"serviceAccount:{sa_email(sa_name, project)}")
               for sa_name, kind, name, _ref, roles in declared for role in roles}
+    # a `used_by` line is declared too, or a key named under resource_roles would lose it
+    wanted |= {("kms_keys", kid, KMS_USER_ROLE, f"serviceAccount:{sa_email(n, project)}")
+               for kid, names in _kms_used_by(cfg).items() for n in names}
     seen, extra = set(), False
     for _sa_name, kind, name, ref, _roles in declared:
         if (kind, name) in seen:          # a resource may be named by several SAs
@@ -2111,9 +2158,16 @@ def _baseline(cfg):
     ids, rotation = [], {}
     for entry in kms:
         if isinstance(entry, dict):
-            if "id" not in entry or set(entry) - {"id", "rotation"}:
-                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation`, nothing else")
+            if "id" not in entry or set(entry) - {"id", "rotation", KMS_USED_BY}:
+                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation` and "
+                         f"`used_by`, nothing else")
             kid = entry["id"]
+            if KMS_USED_BY in entry:
+                used = entry[KMS_USED_BY]
+                if (not isinstance(used, list) or not used
+                        or not all(isinstance(n, str) and n for n in used) or len(set(used)) != len(used)):
+                    sys.exit(f"baseline: kms {kid!r} used_by must be a non-empty list of unique service "
+                             f"account names, got {used!r}")
             if "rotation" in entry:
                 rot = entry["rotation"]
                 m = re.fullmatch(r"([0-9]+)d", rot) if isinstance(rot, str) else None
@@ -2135,6 +2189,24 @@ def _baseline(cfg):
     if missing:
         sys.exit(f"baseline: `apis` must also list {missing} (ADR-016 decision 2)")
     return list(dict.fromkeys(apis)), list(dict.fromkeys(kms)), rotation
+
+
+# A key names the accounts that use it. Bound by the resource_roles handler, not by baseline: baseline
+# runs before service_accounts creates a declared account. Adds only.
+KMS_USED_BY = "used_by"
+KMS_USER_ROLE = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+
+
+def _kms_used_by(cfg):
+    """{key id: [service account names]} for the baseline keys that carry `used_by`."""
+    if _baseline(cfg) is None:
+        return {}
+    out = {}
+    for entry in cfg["baseline"].get("kms") or []:
+        if isinstance(entry, dict) and KMS_USED_BY in entry:
+            names = out.setdefault(entry["id"], [])
+            names += [n for n in entry[KMS_USED_BY] if n not in names]
+    return out
 
 
 def _baseline_keys(cfg):
