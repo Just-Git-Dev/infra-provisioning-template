@@ -219,5 +219,17 @@ def test_the_key_beside_targets_is_refused():
     assert reads == [] and rec.calls == []
 
 
+def test_a_custom_set_role_that_does_not_exist_fails_the_plan():
+    role = "organizations/123456789012/roles/gone"
+    _root()
+    rec, _ = _setup()
+    P._ROLE_STATE[role] = False
+    try:
+        out, exc, _ = call(P.ensure_service_accounts, _cfg([role]), PROJECT)
+    finally:
+        P._ROLE_STATE.pop(role)
+    assert exc is not None and "does not exist" in str(exc.code) and rec.calls == [], (exc, out)
+
+
 if __name__ == "__main__":
     runner(globals())

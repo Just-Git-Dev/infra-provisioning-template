@@ -185,5 +185,28 @@ def test_no_early_read_without_used_by():
     assert [a[:2] for a in reads] == [["projects", "describe"]], reads
 
 
+def test_a_mark_in_the_middle_of_a_description_is_no_mark():
+    rec, _ = _setup(accounts=[(USER, "was [project-owned] once")], dry=False)
+    out, exc, _ = _ensure(_cfg(_used(USER)))
+    assert exc is not None and exc.code == REFUSED and rec.calls == [], (exc, out)
+
+
+def test_a_holder_that_kms_keys_declares_is_not_warned():
+    sas = [{"name": USER}, {"name": OTHER, "resource_roles": {"kms_keys": {KEY: [ROLE]}}}]
+    _setup(holders=[USER, OTHER])
+    out, exc, _ = _ensure(_cfg(_used(USER), sas))
+    assert exc is None and "::warning::" not in out, (exc, out)
+
+
+def test_a_holder_of_another_project_is_not_warned():
+    foreign = "serviceAccount:x@other.iam.gserviceaccount.com"
+    rec, _ = _setup()
+    inner = P.gout
+    P.gout = lambda args, project=None: (f"{ROLE},{foreign}" if args[:3] == ["kms", "keys", "get-iam-policy"]
+                                         else inner(args, project))
+    out, exc, _ = _ensure(_cfg(_used(USER), [{"name": USER}]))
+    assert exc is None and "::warning::" not in out, (exc, out)
+
+
 if __name__ == "__main__":
     runner(globals())

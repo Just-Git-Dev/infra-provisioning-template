@@ -163,5 +163,41 @@ def test_unreadable_project_policy_fails_the_prune():
     assert rec.calls == []
 
 
+def test_an_apply_prune_plans_nothing_for_the_audit():
+    _root()
+    _setup(held=[(DEP, ROLE, None)], dry=False)
+    call(P.prune_service_accounts, _cfg(), PROJECT)
+    assert P._PLANNED_REMOVALS == set(), P._PLANNED_REMOVALS
+
+
+def test_an_apply_audit_ignores_planned_removals():
+    _root()
+    _setup(held=[(DEP, ROLE, None)], dry=False)
+    P._PLANNED_REMOVALS.add((email(DEP), ROLE))
+    out, exc, _ = call(P.audit_service_accounts, _cfg(), PROJECT)
+    assert exc is not None and DEP in str(exc.code), (exc, out)
+    P._PLANNED_REMOVALS.clear()
+
+
+def test_each_prune_starts_with_no_planned_removals():
+    _root()
+    _setup()
+    P._PLANNED_REMOVALS.add(("stale@p", ROLE))
+    call(P.prune_service_accounts, _cfg(), PROJECT)
+    assert P._PLANNED_REMOVALS == set(), P._PLANNED_REMOVALS
+
+
+def test_the_provisioner_is_never_a_project_made_account():
+    _root()
+    cfg = {**_cfg(), "provisioner": {"service_account": email("prov")}}
+    inner_rec, _ = _setup(held=[("prov", ROLE, None)], dry=False, live=(DEP, TESTER, DECL, "prov"))
+    base = P.gout
+    P.gout = lambda args, project=None: (
+        json.dumps([{"email": email("prov"), "description": MARK}])
+        if args[:3] == ["iam", "service-accounts", "list"] else base(args, project))
+    out, exc, _ = call(P.prune_service_accounts, cfg, PROJECT)
+    assert exc is None and _removes(inner_rec) == [], (exc, out, inner_rec.calls)
+
+
 if __name__ == "__main__":
     runner(globals())

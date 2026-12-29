@@ -271,5 +271,29 @@ def test_a_missing_hand_over_account_stops_the_run_before_any_write():
         assert rec.calls == [], rec.calls
 
 
+def test_display_name_drift_alone_is_written():
+    rec, _ = _setup({RUN: ("Old name", MARK + "d")}, dry=False)
+    out, exc, _ = _ensure(_cfg({"name": RUN, "description": "d", "display_name": "New name",
+                                "handover": "project-owned"}))
+    assert exc is None and _flag(_updates(rec, RUN)[0], "--display-name") == "New name", (out, rec.calls)
+
+
+def test_unreadable_metadata_fails():
+    for raw in ("[]", "not json"):
+        rec, _ = _setup({RUN: ("x", "y")}, dry=False)
+        inner = P.gout
+        P.gout = lambda args, project=None, raw=raw: (
+            raw if "--format=json(displayName,description)" in args else inner(args, project))
+        out, exc, _ = _ensure(_cfg({"name": RUN, "description": "d", "handover": "project-owned"}))
+        assert exc is not None and exc.code == f"handover: the live metadata of {RUN} is not readable", (exc, out)
+        assert rec.calls == []
+
+
+def test_in_the_mode_a_marked_declared_account_is_not_refused():
+    _setup({RUN: ("x", MARK + "d")})
+    out, exc, _ = _ensure(_cfg({"name": RUN, "description": "d"}, mode=True))
+    assert exc is None, (exc, out)
+
+
 if __name__ == "__main__":
     runner(globals())

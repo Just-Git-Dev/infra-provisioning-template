@@ -218,5 +218,43 @@ def test_policy_read_failure_of_one_job_fails():
     _fails(out, exc, "PERMISSION_DENIED")
 
 
+def test_a_starter_of_another_project_is_red():
+    member = f"serviceAccount:{STARTER}@other.iam.gserviceaccount.com"
+    out, exc, _ = _run(mode=True, accounts=[(STARTER, "[project-owned] s")],
+                       policies={"nightly-sweep": [_line(EXEC, member)]})
+    assert exc is not None and member in str(exc.code), (exc, out)
+
+
+def test_a_declared_line_of_another_region_is_red():
+    cfg = {"service_accounts": [{"name": "sweep-starter", "resource_roles": {"run_jobs": {
+        "us-central1/nightly-sweep": ["run.jobsExecutor"]}}}]}
+    out, exc, _ = _run(cfg, policies={"nightly-sweep": [_line(EXEC, _sa("sweep-starter"))]})
+    assert exc is not None and "europe-west1/nightly-sweep" in str(exc.code), (exc, out)
+
+
+def test_a_mark_in_the_middle_of_a_description_is_no_mark():
+    out, exc, _ = _run(mode=True, accounts=[(STARTER, "was [project-owned] once")],
+                       policies={"nightly-sweep": [_line(EXEC, _sa(STARTER))]})
+    assert exc is not None, out
+
+
+def test_every_finding_fails_the_run_and_is_named():
+    out, exc, _ = _run(policies={"nightly-sweep": [_line(EXEC, "user:a@example.com")],
+                                 "db-migrate": [_line(EXEC, "user:b@example.com")]})
+    assert exc is not None and "user:a@" in str(exc.code) and "user:b@" in str(exc.code), (exc, out)
+    assert "2 finding(s)" in out, out
+
+
+def test_the_access_list_is_read_in_the_jobs_own_region():
+    _out, _exc, seen = _run()
+    reads = [a for a in seen if a[:3] == ["run", "jobs", "get-iam-policy"]]
+    assert len(reads) == 2 and all(a[a.index("--region") + 1] == "europe-west1" for a in reads), reads
+
+
+def test_a_binding_without_members_is_unreadable():
+    out, exc, _ = _run(policies={"db-migrate": json.dumps({"bindings": [{"role": EXEC}]})})
+    _fails(out, exc, "is not readable")
+
+
 if __name__ == "__main__":
     runner(globals())
