@@ -109,6 +109,27 @@ Every line on every Job's access list must be declared under `resource_roles.run
 Any other line fails the run. It prints how many Jobs it examined; with the Cloud Run Admin API off it
 examines 0 and passes. A list that any region did not answer fails the run.
 
+### `handover` — give an existing account to the project's own automation
+
+```yaml
+service_accounts:
+  - name: payments-api-run
+    description: Runtime account of payments-api; owned by the payments team
+    display_name: Payments API runtime          # optional; read only with handover
+    handover: project-owned
+    deployed_by: [payments-api-deployer]
+    handover_deployer:                          # required with handover + deployed_by
+      description: Deploy account of payments-api; owned by the payments team
+```
+
+- The account's description becomes `[project-owned] ` + your text, byte for byte: no provenance suffix, never cut.
+  The limit is 240 bytes. Without `display_name` the live display name is left alone.
+- The account must exist: a hand-over never creates one. Its grants are ensured as before.
+- Not valid on a `retire: true` entry, on an account with `wif_repos` / `wif_subjects`, or with
+  `project.accounts: project-owned` (apply the hand-over first, then remove the entry and set the mode).
+- To take it back, set `handover: withdrawn`, apply, then drop the keys. Deleting the keys of a marked
+  account stops the run.
+
 ### `capability:<name>` — one friendly name for a SET of roles
 
 A capability is an alias for the roles some job actually needs. `capability:observability-read`

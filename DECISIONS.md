@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-47 entries. Newest first.
+48 entries. Newest first.
 
+- [2026-12-29 — The engine writes the project-owned marker once, on a hand-over](#2026-12-29--the-engine-writes-the-project-owned-marker-once-on-a-hand-over)
 - [2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named](#2026-12-29--a-read-only-audit-of-cloud-run-job-access-lists-that-runs-only-when-named)
 - [2026-12-29 — A role for every service account of a project (account_set_roles)](#2026-12-29--a-role-for-every-service-account-of-a-project-account_set_roles)
 - `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
@@ -54,6 +55,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — The engine writes the project-owned marker once, on a hand-over
+
+**Context.** A project that takes over its accounts has its own automation accept only marked accounts. The accounts that already exist carry no mark.
+
+**Decision.** `handover` on an entry makes this engine write the mark plus the register's text, exactly: no provenance suffix and no clipping, because both sides must compare the same bytes. It never creates an account. A marked account whose entry lost the key stops the run, so a hand-over is not undone by deleting a line.
+
+**Supersedes.** The 2026-12-16 entry, where only the project's own automation wrote the marker.
 
 ## 2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named
 

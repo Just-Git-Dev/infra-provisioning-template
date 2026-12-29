@@ -7,3 +7,5 @@
 Not recorded: a DELETED role (none exists to record); the engine's handling of one is unverified.
 
 `jobs_list.json` is the recorded shape of `gcloud run jobs list --format=json(metadata.name,metadata.labels)` with the names replaced.
+
+`handover-cases.json` is the shared hand-over fixture, byte for byte the same in the shared register workflows; its sha256 is pinned in `tests/test_handover.py`.

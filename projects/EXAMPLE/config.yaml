@@ -77,6 +77,14 @@ targets:
         description: "Runtime identity for the app"
         roles: [cloudtrace.agent, logging.logWriter]
 
+      # HAND-OVER of an existing account to the project's own automation: the engine writes the
+      # "[project-owned] " mark once (see the README). Example:
+      # - name: your-api-run
+      #   description: "Runtime account of your-api"
+      #   handover: project-owned          # or withdrawn, to take it back
+      #   deployed_by: [your-api-deployer]
+      #   handover_deployer: { description: "Deploy account of your-api" }
+
     # A HUMAN or GROUP granted a role ON one of the SAs above — the mirror of resource_roles
     # (what the SA may reach) — so a person can impersonate it instead of using their own,
     # far wider, identity. Top-level within the target, NOT nested under a service account:

@@ -476,6 +476,113 @@ def _validate_account_set_roles(cfg):
                      f"provisioner could not bind it")
 
 
+# ── hand-over: `handover` on a service_accounts entry ────────────────────────
+# The engine writes the project-owned mark once, on an account that already exists, so the project's
+# own automation accepts it. The text is written exactly: no provenance suffix, never clipped.
+HANDOVER = "handover"
+HANDOVER_VALUES = ("project-owned", "withdrawn")
+HANDOVER_DEPLOYER = "handover_deployer"
+HANDOVER_LIMIT_BYTES = 240          # Google allows 256 and the mark takes 16
+_HANDOVER_DISPLAY_NAME_MAX = 100
+
+
+def _handover_text(description, withdrawn=False):
+    text = description.rstrip("\n")
+    return text if withdrawn else PROJECT_OWNED_MARKER + text
+
+
+def _check_handover_display_name(who, field, block):
+    if "display_name" not in block:
+        return
+    value = block["display_name"]
+    if (not isinstance(value, str) or not value
+            or len(value.encode("utf-8")) > _HANDOVER_DISPLAY_NAME_MAX):
+        sys.exit(f"{who}: {field} must be a non-empty string of at most 100 bytes")
+
+
+def _check_handover_description(who, field, value):
+    if not isinstance(value, str) or not value.rstrip("\n"):
+        sys.exit(f"{who}: handover needs a {field} (the register's text, byte for byte)")
+    mark = PROJECT_OWNED_MARKER.strip()
+    if value.startswith(mark):
+        sys.exit(f"{who}: a handover {field} may not start with '{mark}': the engine adds the marker")
+    size = len(value.encode("utf-8"))
+    if size > HANDOVER_LIMIT_BYTES:
+        sys.exit(f"{who}: handover {field} is {size} bytes, the limit is 240 (Google allows 256 and the "
+                 f"marker takes 16); the engine never cuts a hand-over text")
+    text = value.rstrip("\n")
+    if text != text.strip() or not text.isprintable():
+        sys.exit(f"{who}: a handover {field} may not begin or end with white space or hold a control "
+                 f"character")
+
+
+def _validate_handover(cfg):
+    sas = cfg.get("service_accounts") or []
+    declared = {sa.get("name") for sa in sas}
+    for sa in sas:
+        who = f"service account {sa.get('name')!r}"
+        if HANDOVER not in sa:
+            if "display_name" in sa:
+                sys.exit(f"{who}: display_name is read only on an entry with handover")
+            if HANDOVER_DEPLOYER in sa:
+                sys.exit(f"{who}: handover_deployer needs handover and deployed_by on the same entry")
+            continue
+        value = sa[HANDOVER]
+        if value not in HANDOVER_VALUES:
+            sys.exit(f"{who}: handover must be 'project-owned' or 'withdrawn', got {value!r}")
+        if _retired(sa):
+            sys.exit(f"{who}: handover is not valid on a retire: true entry")
+        if "wif_repos" in sa or "wif_subjects" in sa:
+            sys.exit(f"{who}: handover is not valid on an account with a GitHub sign-in "
+                     f"(wif_repos / wif_subjects)")
+        if _project_owned(cfg):
+            sys.exit(f"project.accounts is project-owned: {who} carries handover. Apply the hand-over "
+                     f"first, then remove the entry and set the mode.")
+        _check_handover_description(who, "description", sa.get("description"))
+        _check_handover_display_name(who, "display_name", sa)
+        deployers = sa.get("deployed_by") or []
+        if HANDOVER_DEPLOYER in sa and not deployers:
+            sys.exit(f"{who}: handover_deployer needs handover and deployed_by on the same entry")
+        if not deployers:
+            continue
+        block = sa.get(HANDOVER_DEPLOYER)
+        if not isinstance(block, dict):
+            sys.exit(f"{who}: handover with deployed_by needs handover_deployer: {{description, display_name}}")
+        if set(block) - {"description", "display_name"}:
+            sys.exit(f"{who}: handover_deployer may hold only description and display_name, got "
+                     f"{sorted(block)}")
+        for deployer in deployers:
+            if deployer in declared:
+                sys.exit(f"{who}: handover_deployer names {deployer!r}, which is also declared in "
+                         f"service_accounts; give that entry its own handover")
+        _check_handover_description(who, "handover_deployer.description", block.get("description"))
+        _check_handover_display_name(who, "handover_deployer.display_name", block)
+
+
+def _hand_over(name, email, want_description, want_display_name, project, verb):
+    """Write the exact hand-over text on an account that EXISTS; never creates one. A display name is
+    written and compared only when one is given. Read as JSON: a blank display name shifts the columns
+    of the tab form."""
+    raw = sa_gout(["iam", "service-accounts", "describe", email,
+                   "--format=json(displayName,description)"], project)
+    if not raw:
+        sys.exit(f"handover: service account {name} does not exist in {project}: a hand-over marks an "
+                 f"existing account, it never creates one")
+    try:
+        live = json.loads(raw)
+    except ValueError:
+        live = None
+    if not isinstance(live, dict):
+        sys.exit(f"handover: the live metadata of {name} is not readable")
+    if (live.get("description", "") == want_description
+            and (want_display_name is None or live.get("displayName", "") == want_display_name)):
+        c("ok", f"sa {email} (handed over)")
+        return
+    extra = [f"--display-name={want_display_name}"] if want_display_name is not None else []
+    do(["iam", "service-accounts", "update", email, f"--description={want_description}"] + extra,
+       project, f"  {verb} {email}")
+
+
 # ── retirement: `retire: true` marks an SA for deletion by the --retire mode ───
 # A retired entry is a TOMBSTONE: it may carry only these keys, so no handler can bind to it.
 _RETIRE_KEYS = {"name", "retire", "description", "reason"}
@@ -567,6 +674,11 @@ def ensure_service_accounts(cfg, project):
         purpose = sa.get("description", "")
         want_dn = _clip(purpose or name, _DISPLAY_NAME_MAX)
         want_desc = _described(purpose)
+        if sa.get(HANDOVER) == "project-owned":
+            _hand_over(name, email, _handover_text(purpose), sa.get("display_name"), project, "hand over")
+            _ensure_project_roles(project, name, email, roles)
+            _ensure_deployer_handover(sa, project)
+            continue
         # TAB-separated, and deliberately NOT a custom delimiter: gcloud silently IGNORES
         # `value[delimiter=<control char>]` and falls back to a tab, so splitting on the
         # requested delimiter never matched, every SA compared as drifted, and the reconcile
@@ -574,6 +686,15 @@ def ensure_service_accounts(cfg, project):
         # partitioning on the FIRST one keeps any tab inside a description with the description.
         live = sa_gout(["iam", "service-accounts", "describe", email,
                      "--format=value(displayName,description)"], project)
+        if sa.get(HANDOVER) and not live:
+            sys.exit(f"handover: service account {name} does not exist in {project}: a hand-over marks "
+                     f"an existing account, it never creates one")
+        if live and HANDOVER not in sa and not _project_owned(cfg):
+            # The tab form shifts when the display name is blank: the description is then all of it.
+            have_dn, tab, have_desc = live.partition("\t")
+            if (have_desc if tab else have_dn).startswith(PROJECT_OWNED_MARKER):
+                sys.exit(f"service account {name!r} is marked [project-owned] but its entry has no "
+                         f"handover: set handover to project-owned or withdrawn")
         if live:
             # RECONCILE, don't just create. Metadata used to be written at create only, so a
             # config `description:` edit never reached GCP and displayNames silently went
@@ -593,16 +714,33 @@ def ensure_service_accounts(cfg, project):
                project, f"create sa {email}")
             if not core.DRY:
                 _CREATED.add(email)     # binds naming it may now race its propagation (see _bind_retrying)
-        # One role per call — never a batch. A capability expanding to N roles emits N
-        # calls for the hasOnly() reason spelled out above _expand_roles.
-        for role in roles:
-            require_role_exists(role)
-            if sa_has_role(project, email, role):
-                c("ok", f"  role {role}")
-            else:
-                bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
-                    f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
+        _ensure_project_roles(project, name, email, roles)
+        _ensure_deployer_handover(sa, project)
     _ensure_account_set_roles(cfg, project)
+
+
+def _ensure_project_roles(project, name, email, roles):
+    # One role per call — never a batch. A capability expanding to N roles emits N
+    # calls for the hasOnly() reason spelled out above _expand_roles.
+    for role in roles:
+        require_role_exists(role)
+        if sa_has_role(project, email, role):
+            c("ok", f"  role {role}")
+        else:
+            bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
+                f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
+
+
+def _ensure_deployer_handover(sa, project):
+    """The text of each account named in `deployed_by` on a handed-over (or withdrawn) entry."""
+    if not sa.get(HANDOVER):
+        return
+    withdrawn = sa[HANDOVER] == "withdrawn"
+    block = sa.get(HANDOVER_DEPLOYER) or {}
+    for deployer in sa.get("deployed_by") or []:
+        _hand_over(deployer, sa_email(deployer, project),
+                   _handover_text(block["description"], withdrawn), block.get("display_name"), project,
+                   "withdraw hand-over of" if withdrawn else "hand over")
 
 
 def _ensure_account_set_roles(cfg, project):
@@ -3018,6 +3156,7 @@ def context(target):
 def validate(target):
     """Config-shape check the CLI runs BEFORE preflight, so every mode (even `--only wif`)
     refuses a malformed `retire: true` entry, and a bad `project.accounts`."""
+    _validate_handover(target)     # first: a retired entry with handover gets the hand-over text
     validate_retired(target)
     _validate_account_set_roles(target)
     project = target.get("project") or {}

@@ -51,6 +51,12 @@ which pins a **full commit SHA**, not `@v1`.
   or, in the project-owned mode, when it gives an executor role to the marked `<job>-invoker` of that
   Job. **Stated limit:** in the mode the rule goes by names; a marked account named
   `<other-job>-invoker` on its own Job passes. The project's own report covers that.
+- **Hand-over** (`handover: project-owned | withdrawn` on a `service_accounts` entry) writes the
+  `[project-owned] ` mark once, on an account that already exists (never creates). The text is written
+  exactly: no provenance suffix, never clipped, at most 240 bytes; `handover_deployer` gives the text of
+  the `deployed_by` account. A marked account under an entry without `handover` (mode off) stops the run,
+  so the way back is `withdrawn`, apply, then drop the keys. Grants, audits and pruners read the entry as
+  before. `tests/fixtures/handover-cases.json` is shared with the register workflows; do not edit it alone.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a
