@@ -2303,6 +2303,36 @@ def prune_service_accounts(cfg, project):
                 c("err", f"{name}: stray {role} (provisioner cannot remove — IP3)")
                 core.STRAY.append(f"{name}: {role}")
     _prune_account_set_roles(cfg, project)
+    _prune_project_made_roles(cfg, project)
+
+
+def _prune_project_made_roles(cfg, project):
+    """In the project-owned mode a project-made account may hold no project role: remove the direct,
+    unconditional, grantable ones. Roles of declared and unmarked accounts are not touched here."""
+    names = sorted(_project_made_names(cfg, project))
+    if not _project_owned(cfg):
+        return
+    bindings = _project_policy_bindings(project, "prune service_accounts") if names else []
+    allow, held_any = None, False
+    for name in names:
+        email, who = sa_email(name, project), f"{name} (project-made)"
+        held = sorted({(str(b.get("role")), (b.get("condition") or {}).get("title"), bool(b.get("condition")))
+                       for b in bindings if f"serviceAccount:{email}" in (b.get("members") or [])}, key=str)
+        for role, title, conditional in held:
+            held_any = True
+            if conditional:
+                c("skip", f"{who}: conditional binding {role} ({title}) not engine-owned, kept")
+                continue
+            allow = grantable_roles() if allow is None else allow
+            if role in allow:
+                _remove_binding(project, email, role, who)
+                if core.DRY:
+                    _PLANNED_REMOVALS.add((email, role))
+            else:
+                c("err", f"{who}: stray {role} (provisioner cannot remove — IP3)")
+                core.STRAY.append(f"{who}: {role}")
+    if not held_any:
+        c("ok", f"project-made ({len(names)}): no project roles")
 
 
 def _prune_account_set_roles(cfg, project):
@@ -2600,6 +2630,32 @@ def _sa_audit_findings(cfg, project, strict=True, live=None):
     return findings, examined
 
 
+def _unknown_accounts(cfg, project, listed):
+    """[(name, description)] of the listed accounts config does not know (see _orphan_findings)."""
+    suffix = f"@{project}.iam.gserviceaccount.com"
+    sas = cfg.get("service_accounts") or []
+    known = {sa["name"] for sa in sas} | {PROVISIONER_SA}
+    known.add(provisioner_identity(cfg, project)[0].split("@")[0])
+    for sa in sas:
+        known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
+    out = []
+    for e, desc in listed:
+        name = e[:-len(suffix)] if e.endswith(suffix) else None
+        if name is not None and not name.startswith("firebase-adminsdk") and name not in known:
+            out.append((name, desc))
+    return out
+
+
+def _project_made_names(cfg, project, listed=None):
+    """The accounts the project's own automation made: the project-owned mode, unknown to config,
+    marked. One selection for the audit and the prune."""
+    if not _project_owned(cfg):
+        return []
+    listed = _account_list(project) if listed is None else listed
+    return [name for name, desc in _unknown_accounts(cfg, project, listed)
+            if desc.startswith(PROJECT_OWNED_MARKER)]
+
+
 def _orphan_findings(cfg, project, live):
     """Live SAs of this project that config does not know. KNOWN = declared, `retire: true`
     (even while still live), named in a `deployed_by` list (a project-made deployer), or the
@@ -2607,11 +2663,6 @@ def _orphan_findings(cfg, project, live):
     agents, the default compute and App Engine SAs live under other domains) and
     `firebase-adminsdk-*`. Prints how many live SAs it listed so a silent zero is visible."""
     suffix = f"@{project}.iam.gserviceaccount.com"
-    sas = cfg.get("service_accounts") or []
-    known = {sa["name"] for sa in sas} | {PROVISIONER_SA}
-    known.add(provisioner_identity(cfg, project)[0].split("@")[0])
-    for sa in sas:
-        known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
     listed = _account_list(project)
     if not listed and live:
         # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
@@ -2621,17 +2672,13 @@ def _orphan_findings(cfg, project, live):
                  f"{len(live)} declared service account(s) exist — the read is not trustworthy, "
                  f"so the orphan check proves nothing")
     owned = _project_owned(cfg)
-    made, orphans, marked_orphans = [], [], set()
-    for e, desc in listed:
-        name = e[:-len(suffix)] if e.endswith(suffix) else None
-        if name is None or name.startswith("firebase-adminsdk") or name in known:
-            continue
-        marked = desc.startswith(PROJECT_OWNED_MARKER)
-        if owned and marked:
-            made.append(name)       # the project made it; this engine does not read its policy
+    made = _project_made_names(cfg, project, listed)    # this engine does not read their policy
+    orphans, marked_orphans = [], set()
+    for name, desc in _unknown_accounts(cfg, project, listed):
+        if name in made:
             continue
         orphans.append(name)
-        if marked:
+        if desc.startswith(PROJECT_OWNED_MARKER):
             marked_orphans.add(name)
     if owned:
         if made:
@@ -2671,18 +2718,8 @@ def _orphan_findings(cfg, project, live):
 _SA_SET = re.compile(r"principalSet://cloudresourcemanager\.googleapis\.com/projects/[^/]+/type/ServiceAccount")
 
 
-def _project_made_roles(project, emails, declared=None):
-    """Findings for every project-level role a project-made account holds, conditional bindings
-    included, and a role given to the set of all service accounts of a project (principalSet ...
-    /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
-    the project policy, and only when there is a project-made account; an unreadable policy is a
-    failure, never "holds none". Roles through a group, at folder or organization level or on a
-    resource are not read (a stated limit).
-
-    `declared`: None when `project.account_set_roles` is absent; else the (set member, role) pairs
-    the config declares, which are no finding when held without a condition."""
-    if not emails and declared is None:
-        return []
+def _project_policy_bindings(project, who):
+    """The bindings of the project policy; an unreadable policy exits, it is never "grants nothing"."""
     raw = gout(["projects", "get-iam-policy", project, "--format=json"], project)
     try:
         policy = json.loads(raw) if raw.strip() else None
@@ -2695,15 +2732,40 @@ def _project_made_roles(project, emails, declared=None):
             isinstance(b, dict) and (b.get("members") is None or (
                 isinstance(b["members"], list) and all(isinstance(m, str) for m in b["members"])))
             for b in bindings)):
-        sys.exit(f"sa_audit: the project policy of {project} could not be read")
-    held = set()
+        sys.exit(f"{who}: the project policy of {project} could not be read")
+    return bindings
+
+
+def _project_made_roles(project, emails, declared=None):
+    """Findings for every project-level role a project-made account holds, conditional bindings
+    included, and a role given to the set of all service accounts of a project (principalSet ...
+    /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
+    the project policy, and only when there is a project-made account; an unreadable policy is a
+    failure, never "holds none". Roles through a group, at folder or organization level or on a
+    resource are not read (a stated limit).
+
+    `declared`: None when `project.account_set_roles` is absent; else the (set member, role) pairs
+    the config declares, which are no finding when held without a condition."""
+    if not emails and declared is None:
+        return []
+    bindings = _project_policy_bindings(project, "sa_audit")
+    held, conditional = set(), set()
     for b in bindings:
         for m in b.get("members") or []:
+            if b.get("condition"):
+                conditional.add((m.split(":", 1)[1] if m.startswith("serviceAccount:") else m, str(b.get("role"))))
             if m.startswith("serviceAccount:") and m.split(":", 1)[1] in emails:
                 held.add((m.split(":", 1)[1], str(b.get("role"))))
             elif _SA_SET.fullmatch(m) and not (
                     declared and (m, str(b.get("role"))) in declared and not b.get("condition")):
                 held.add((m, str(b.get("role"))))
+    if core.DRY:
+        # Only what the prune of THIS run planned to remove (filled by prune_service_accounts).
+        left = (held & _PLANNED_REMOVALS) - conditional
+        if left:
+            c("skip", "dry run: not counted, the prune above removes them when applied: "
+                      + "; ".join(f"{who} {role}" for who, role in sorted(left)))
+            held -= left
     return [f"project-made SA {e} holds project role {r}, which no config grants: remove it; a "
             f"project-made account may hold no project role" for e, r in sorted(held)]
 

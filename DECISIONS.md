@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-48 entries. Newest first.
+49 entries. Newest first.
 
+- [2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes](#2026-12-29--prune-removes-project-roles-of-project-made-accounts-a-dry-runs-audit-leaves-out-what-the-same-run-removes)
 - [2026-12-29 — The engine writes the project-owned marker once, on a hand-over](#2026-12-29--the-engine-writes-the-project-owned-marker-once-on-a-hand-over)
 - [2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named](#2026-12-29--a-read-only-audit-of-cloud-run-job-access-lists-that-runs-only-when-named)
 - [2026-12-29 — A role for every service account of a project (account_set_roles)](#2026-12-29--a-role-for-every-service-account-of-a-project-account_set_roles)
@@ -55,6 +56,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes
+
+**Context.** A project-made account may hold no project role, but the engine could only report one, so a person had to remove it by hand.
+
+**Decision.** `--prune service_accounts` removes the direct, unconditional, grantable roles of project-made accounts. The audit of the same dry run does not count a removal that run planned, and lists it, so the dry run does not fail on what its own apply fixes.
+
+**Changes.** The 2026-12-16 entry made such a role a finding only.
 
 ## 2026-12-29 — The engine writes the project-owned marker once, on a hand-over
 

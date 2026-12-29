@@ -90,6 +90,7 @@ tests: venv
 	$(PY) tests/test_account_set_roles.py
 	$(PY) tests/test_job_audit.py
 	$(PY) tests/test_handover.py
+	$(PY) tests/test_project_made_prune.py
 	$(PY) tests/test_anchor.py
 	$(PY) tests/test_ci_make_targets.py
 	$(PY) tests/test_pre_push_hook.py

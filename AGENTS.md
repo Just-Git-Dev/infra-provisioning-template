@@ -119,6 +119,10 @@ which pins a **full commit SHA**, not `@v1`.
   project role held by a project-made account (one `projects get-iam-policy` read; an unreadable policy
   exits), and a live marked account under a `retire: true` entry stops every mode in `preflight`, even
   when the account list comes back empty. `project.accounts` beside `targets:` at the top is refused.
+- **Project roles of project-made accounts** are removed by `--prune service_accounts` (mode only):
+  direct, unconditional, grantable ones; an ungrantable one is stray, a conditional one is kept and stays
+  a finding. In a DRY run the `sa_audit` of the same run leaves out exactly the removals planned and
+  lists them; an apply and `--only sa_audit` leave nothing out.
 - **`secret_audit` is detect-only** (owner ruling 24). For each `<d>-run` that names
   `deployed_by: [<d>-deployer]`, it reads the policy of secret `<d>-env` and flags anything but
   `<d>-run` → `secretAccessor` and `<d>-deployer` → `secretAccessor` + `secretVersionManager` +
