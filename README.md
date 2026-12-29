@@ -141,8 +141,7 @@ baseline:
 ```
 
 Each named account gets `roles/cloudkms.cryptoKeyEncrypterDecrypter` on that key. A name must be declared in
-`service_accounts` (not retired) or be a live account marked `[project-owned]`. It only adds: a holder nothing
-names is reported with a warning and removed by a person.
+`service_accounts` (not retired) or be a live account marked `[project-owned]`. It only adds. A holder of that role that no `used_by` or `resource_roles.kms_keys` line names is warned about. `--prune resource_roles` removes its line only when the account is declared in `service_accounts` and the key is also named under some `resource_roles.kms_keys`; otherwise a person removes it. The check covers every baseline key, but only while some key carries `used_by`: after the last `used_by` in the config is removed, nothing is read or warned.
 
 ### `capability:<name>` — one friendly name for a SET of roles
 

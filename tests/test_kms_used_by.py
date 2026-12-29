@@ -132,7 +132,7 @@ def test_a_name_taken_out_is_warned_never_removed():
         assert exc is None and rec.calls == [], (exc, out, rec.calls)
         if fn is P.ensure_resource_roles:
             assert (f"::warning::resource_roles: KMS key {KEY}: serviceAccount:{email(OTHER)} holds {ROLE} "
-                    f"but no used_by or kms_keys line names it (never removed here; a person removes it)") in out, out
+                    f"but no used_by or kms_keys line names it (the engine never removes it; a person does)") in out, out
             assert out.count("::warning::") == 1, out
 
 
@@ -142,6 +142,28 @@ def test_without_used_by_nothing_changes():
         out, exc, _ = call(fn, _cfg({"id": KEY}), PROJECT)
         assert exc is None and "no resource_roles declared" in out, out
     assert reads == [] and rec.calls == []
+
+
+def test_a_key_that_lost_its_last_name_is_still_checked():
+    cfg = _cfg({"id": KEY}, sas=[{"name": USER}])
+    cfg["baseline"]["kms"].append({"id": KEY + "2", "used_by": [USER]})
+    rec, _ = _setup(holders=[USER, OTHER], dry=False)
+    out, exc, _ = _ensure(cfg)
+    assert exc is None and rec.calls == [], (exc, out, rec.calls)
+    assert f"::warning::resource_roles: KMS key {KEY}: serviceAccount:{email(OTHER)} holds" in out, out
+
+
+def test_the_warning_says_who_removes_the_line():
+    sas = [{"name": USER}, {"name": OTHER},
+           {"name": "keeper", "resource_roles": {"kms_keys": {KEY: ["cloudkms.cryptoKeyDecrypter"]}}}]
+    _setup(holders=[USER, OTHER])
+    out, exc, _ = _ensure(_cfg(_used(USER), sas))
+    assert exc is None, (exc, out)
+    assert ("(`--prune resource_roles` removes it: the account is declared here and the key is named "
+            "under resource_roles.kms_keys)") in out, out
+    rec, _ = _setup(holders=[USER, OTHER], dry=False)
+    call(P.prune_resource_roles, _cfg(_used(USER), sas), PROJECT)
+    assert [a for a in rec.calls if f"--member=serviceAccount:{email(OTHER)}" in a], rec.calls
 
 
 if __name__ == "__main__":

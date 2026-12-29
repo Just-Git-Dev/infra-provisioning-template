@@ -1261,12 +1261,19 @@ def _ensure_kms_used_by(cfg, project, used_by, declared):
                 sys.exit(f"baseline: kms {kid} used_by names {name!r}, which is neither declared in "
                          f"service_accounts nor a live account marked [project-owned]")
     spec = _RESOURCE_KINDS["kms_keys"]
-    for kid, names in used_by.items():
+    owned = {sa_email(sa["name"], project) for sa in cfg.get("service_accounts") or []}
+    rr_keys = {res for _sa, kind, res, _ref, _roles in declared if kind == "kms_keys"}
+    # every baseline key, so that a key whose last name was removed is still looked at
+    for kid in _baseline(cfg)[1]:
+        names = used_by.get(kid, [])
         ref = spec["ref"](kid, project)
         live = _describe_created(spec["args"]("describe", ref, project), ref)
-        if not live and not core.DRY:
-            raise SystemExit(f"resource_roles: {spec['noun']} {kid!r} does not exist in {project}."
-                             + _waited_note(ref))
+        if not live:
+            if not names:
+                continue
+            if not core.DRY:
+                raise SystemExit(f"resource_roles: {spec['noun']} {kid!r} does not exist in {project}."
+                                 + _waited_note(ref))
         # not live in a dry run: the baseline step of THIS run creates it, so plan the bind
         holders = {m for r, m in resource_policy("kms_keys", ref, project)
                    if r == KMS_USER_ROLE} if live else set()
@@ -1284,8 +1291,12 @@ def _ensure_kms_used_by(cfg, project, used_by, declared):
                   for sa_name, kind, res, _ref, _roles in declared if (kind, res) == ("kms_keys", kid)}
         for member in sorted(holders - named):
             if member.startswith("serviceAccount:") and member.endswith(f"@{project}.iam.gserviceaccount.com"):
+                how = ("`--prune resource_roles` removes it: the account is declared here and the key is "
+                       "named under resource_roles.kms_keys"
+                       if kid in rr_keys and member.split(":", 1)[1] in owned
+                       else "the engine never removes it; a person does")
                 print(f"::warning::resource_roles: KMS key {kid}: {member} holds {KMS_USER_ROLE} but no "
-                      f"used_by or kms_keys line names it (never removed here; a person removes it)")
+                      f"used_by or kms_keys line names it ({how})")
 
 
 def prune_resource_roles(cfg, project):

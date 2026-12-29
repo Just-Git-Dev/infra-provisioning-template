@@ -59,7 +59,7 @@ which pins a **full commit SHA**, not `@v1`.
   before. `tests/fixtures/handover-cases.json` is shared with the register workflows; do not edit it alone.
 - **A baseline KMS key names who uses it** (`used_by` on the `baseline.kms` mapping): each name gets
   `roles/cloudkms.cryptoKeyEncrypterDecrypter`, bound by `resource_roles` (after the accounts exist). A
-  name must be a declared, not-retired account or a live marked one. Adds only; taking a name out warns.
+  name must be a declared, not-retired account or a live marked one. It only adds. A holder of that role that no `used_by` or `resource_roles.kms_keys` line names is warned about. `--prune resource_roles` removes its line only when the account is declared in `service_accounts` and the key is also named under some `resource_roles.kms_keys`; otherwise a person removes it. The check covers every baseline key, but only while some key carries `used_by`: after the last `used_by` in the config is removed, nothing is read or warned.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a
