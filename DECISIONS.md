@@ -5,8 +5,14 @@ the alternatives were. Newest first.
 
 ## Index
 
-45 entries. Newest first.
+51 entries. Newest first.
 
+- [2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over](#2026-12-29--review-fixes-check-names-before-the-first-write-and-check-the-derived-deployer-before-a-hand-over)
+- [2026-12-29 — A baseline KMS key names the accounts that use it (used_by)](#2026-12-29--a-baseline-kms-key-names-the-accounts-that-use-it-used_by)
+- [2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes](#2026-12-29--prune-removes-project-roles-of-project-made-accounts-a-dry-runs-audit-leaves-out-what-the-same-run-removes)
+- [2026-12-29 — The engine writes the project-owned marker once, on a hand-over](#2026-12-29--the-engine-writes-the-project-owned-marker-once-on-a-hand-over)
+- [2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named](#2026-12-29--a-read-only-audit-of-cloud-run-job-access-lists-that-runs-only-when-named)
+- [2026-12-29 — A role for every service account of a project (account_set_roles)](#2026-12-29--a-role-for-every-service-account-of-a-project-account_set_roles)
 - `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
 - [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
 - [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
@@ -52,6 +58,60 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over
+
+**Symptom** (found in review, before any release). A hand-over could mark a shared account named in `deployed_by`; a missing hand-over account or unknown `used_by` name stopped a run after it had already written; a key whose last name was removed was never looked at.
+
+**Root cause.** The `deployed_by` shape rule ran in `act_as`, after `service_accounts` had written; existence checks sat next to each write; the holder check looped over keys with `used_by` only.
+
+**Why it was not caught.** Each step was tested alone, not a whole run with a bad entry, and no test removed a name completely.
+
+**Fix.** `validate` applies the deployer rule; `preflight` checks hand-over accounts and `used_by` names (no new read for a config without either); every baseline key is checked while any key carries `used_by`. The top-level `account_set_roles` beside `targets:` is refused.
+
+**Prevention.** Tests run `provision.run` and assert zero mutating calls for each refusal. Known limit: after the last `used_by` in a config is removed, nothing is read.
+
+## 2026-12-29 — A baseline KMS key names the accounts that use it (used_by)
+
+**Context.** An account that uses a key had to be declared here with `resource_roles.kms_keys`, which an account the project makes itself is not.
+
+**Decision.** `used_by` on the key binds the encrypt and decrypt role, in the `resource_roles` step: `baseline` runs before a declared account exists. The pruner counts the line as declared. It only adds; a holder nothing names is a warning.
+
+**Alternative rejected.** A pruner for this one line: a person removes it.
+
+## 2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes
+
+**Context.** A project-made account may hold no project role, but the engine could only report one, so a person had to remove it by hand.
+
+**Decision.** `--prune service_accounts` removes the direct, unconditional, grantable roles of project-made accounts. The audit of the same dry run does not count a removal that run planned, and lists it, so the dry run does not fail on what its own apply fixes.
+
+**Changes.** The 2026-12-16 entry made such a role a finding only.
+
+## 2026-12-29 — The engine writes the project-owned marker once, on a hand-over
+
+**Context.** A project that takes over its accounts has its own automation accept only marked accounts. The accounts that already exist carry no mark.
+
+**Decision.** `handover` on an entry makes this engine write the mark plus the register's text, exactly: no provenance suffix and no clipping, because both sides must compare the same bytes. It never creates an account. A marked account whose entry lost the key stops the run, so a hand-over is not undone by deleting a line.
+
+**Supersedes.** The 2026-12-16 entry, where only the project's own automation wrote the marker.
+
+## 2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named
+
+**Context.** A Job's access list says who may start it, and nothing read it. The provisioner may read and write one Job's list but may not list Jobs, and `sa_audit` runs on every Provision run, applies included.
+
+**Decision.** `--only job_audit` is a third registry, `NAMED_ONLY`: never part of a run of everything, so it runs under an identity that can list Jobs. An API that is off is recognised from the enabled-API list, with an empty list as a failed read, not from gcloud's error text. A list that a region did not answer fails the run (gcloud only warns and exits 0).
+
+**Alternative rejected.** Adding it to `sa_audit`: every apply would fail on the missing list permission.
+
+## 2026-12-29 — A role for every service account of a project (account_set_roles)
+
+**Context.** Some project roles (the telemetry ones) are wanted on every service account of a project, including accounts the project's own automation makes, which this config does not declare.
+
+**Decision.** `project.account_set_roles` binds a role on the project's service-account set. It has its own allow-list file in the config root, and each role must also be grantable so the provisioner can take it back. It lives inside the `service_accounts` handler and pruner: no new handler name, so a consumer's fixed `--only` list stays right. A config without the key makes the same reads and writes as before.
+
+**Supersedes.** The 2026-12-16 entry's "every grant to an account set is a finding" now holds for undeclared sets only: another project's set, a conditional binding and an unlisted role stay findings.
+
+**Alternative rejected.** Listing the roles on each account: it needs a devops change for every new service.
 
 ## 2026-12-17 — A missing service account reads as missing (v1.19.1)
 

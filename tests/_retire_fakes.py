@@ -113,6 +113,21 @@ def install_via_gcloud(model, fail_on, stderr="ERROR: PERMISSION_DENIED"):
     P.gcloud = gcloud
 
 
+def install_with_stderr(model, warn_on, stderr):
+    """install_via_gcloud with nothing failing, but every argv for which `warn_on(args)` is true
+    succeeds AND carries `stderr`: gcloud's partial-list warnings arrive with exit 0."""
+    install_via_gcloud(model, lambda args: False)
+    inner = P.gcloud
+
+    def gcloud(args, project=None, check=True):
+        r = inner(args, project, check)
+        if warn_on(args):
+            r.stderr = stderr
+        return r
+
+    P.gcloud = gcloud
+
+
 class Recorder:
     """P.gcloud stub: records argv, never runs anything."""
 

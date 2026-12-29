@@ -1,0 +1,24 @@
+[
+  {
+    "metadata": {
+      "labels": {
+        "cloud.googleapis.com/location": "europe-west1",
+        "run.googleapis.com/lastUpdatedTime": "2026-01-01T00:00:00.000000Z",
+        "run.googleapis.com/satisfiesPzs": "true"
+      },
+      "name": "nightly-sweep",
+      "namespace": "123"
+    }
+  },
+  {
+    "metadata": {
+      "labels": {
+        "cloud.googleapis.com/location": "europe-west1",
+        "run.googleapis.com/lastUpdatedTime": "2026-01-01T00:00:00.000000Z",
+        "run.googleapis.com/satisfiesPzs": "true"
+      },
+      "name": "db-migrate",
+      "namespace": "123"
+    }
+  }
+]

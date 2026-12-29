@@ -38,6 +38,31 @@ which pins a **full commit SHA**, not `@v1`.
   API list and KMS key rings/keys, create/enable only, first in `HANDLERS`, `--prune` report-only. Never
   add a disable/delete/destroy path to it. A `deployed_by` deployer also gets the org role
   `deployerReader` (R13), org taken from `provisioner.scope`.
+- **Account-set roles** (`project.account_set_roles`) give a project role to EVERY service account of
+  the project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`).
+  A role must be in the config root's `bootstrap/account-set-grantable-roles.txt` AND
+  `grantable-roles.txt`; no capabilities. Key absent: the set is neither read nor written. `[]`: this
+  config owns the set and wants no role on it (the way back: set `[]`, prune, drop the key).
+  `ensure_service_accounts` binds one role per call, the prune removes an undeclared grantable one,
+  and `sa_audit` accepts only a declared, unconditional pair on THIS project's set.
+- `--prune` runs only the removal steps, never the add steps. Where one grant replaces another, go in this order: apply without `--prune`, read the new grant back, then `--prune`. This holds for set roles and `used_by` above all.
+- **`job_audit` is named-only** (`NAMED_ONLY`, never in `HANDLERS`/`PRUNERS`): it runs only under
+  `--only job_audit`, because the provisioner may not list Jobs and `sa_audit` runs on every apply. It
+  mutates nothing. A line on a Job's access list passes only when `resource_roles.run_jobs` declares it,
+  or, in the project-owned mode, when it gives an executor role to the marked `<job>-invoker` of that
+  Job. **Stated limit:** in the mode the rule goes by names; a marked account named
+  `<other-job>-invoker` on its own Job passes. The project's own report covers that. Also: gcloud makes one
+  list call per run and follows no continue token; and a project with the Run API off is counted as 0 Jobs
+  because none can run there, not because none can exist.
+- **Hand-over** (`handover: project-owned | withdrawn` on a `service_accounts` entry) writes the
+  `[project-owned] ` mark once, on an account that already exists (never creates). The text is written
+  exactly: no provenance suffix, never clipped, at most 240 bytes; `handover_deployer` gives the text of
+  the `deployed_by` account, which must be exactly one (one text cannot belong to two accounts). A marked account under an entry without `handover` (mode off) stops the run,
+  so the way back is `withdrawn`, apply, then drop the keys. Grants, audits and pruners read the entry as
+  before. `tests/fixtures/handover-cases.json` is shared with the register workflows; do not edit it alone.
+- **A baseline KMS key names who uses it** (`used_by` on the `baseline.kms` mapping): each name gets
+  `roles/cloudkms.cryptoKeyEncrypterDecrypter`, bound by `resource_roles` (after the accounts exist). A
+  name must be a declared, not-retired account or a live marked one. It only adds. A holder of that role that no `used_by` or `resource_roles.kms_keys` line names is warned about. `--prune resource_roles` removes its line only when the account is declared in `service_accounts` and the key is also named under some `resource_roles.kms_keys`; otherwise a person removes it. The check covers every baseline key, but only while some key carries `used_by`: after the last `used_by` in the config is removed, nothing is read or warned.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a
@@ -100,6 +125,10 @@ which pins a **full commit SHA**, not `@v1`.
   project role held by a project-made account (one `projects get-iam-policy` read; an unreadable policy
   exits), and a live marked account under a `retire: true` entry stops every mode in `preflight`, even
   when the account list comes back empty. `project.accounts` beside `targets:` at the top is refused.
+- **Project roles of project-made accounts** are removed by `--prune service_accounts` (mode only):
+  direct, unconditional, grantable ones; an ungrantable one is stray, a conditional one is kept and stays
+  a finding. In a DRY run the `sa_audit` of the same run leaves out exactly the removals planned and
+  lists them; an apply and `--only sa_audit` leave nothing out.
 - **`secret_audit` is detect-only** (owner ruling 24). For each `<d>-run` that names
   `deployed_by: [<d>-deployer]`, it reads the policy of secret `<d>-env` and flags anything but
   `<d>-run` → `secretAccessor` and `<d>-deployer` → `secretAccessor` + `secretVersionManager` +

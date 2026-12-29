@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "marker": "[project-owned] ",
+  "limit_bytes": 240,
+  "cases": [
+    {
+      "id": "normal",
+      "name": "payments-api-run",
+      "description": "Runtime account of payments-api; owned by the payments team",
+      "display_name": "Payments API runtime",
+      "handover": "project-owned",
+      "live_description": "[project-owned] Runtime account of payments-api; owned by the payments team",
+      "live_display_name": "Payments API runtime"
+    },
+    {
+      "id": "no-display-name",
+      "name": "payments-api-deployer",
+      "description": "Deploy account of payments-api; owned by the payments team",
+      "display_name": null,
+      "handover": "project-owned",
+      "live_description": "[project-owned] Deploy account of payments-api; owned by the payments team",
+      "live_display_name": null
+    },
+    {
+      "id": "non-ascii",
+      "name": "ledger-api-run",
+      "description": "Compte d’exécution de ledger-api — équipe paiements (台帳)",
+      "display_name": "Ledger API – exécution",
+      "handover": "project-owned",
+      "live_description": "[project-owned] Compte d’exécution de ledger-api — équipe paiements (台帳)",
+      "live_display_name": "Ledger API – exécution"
+    },
+    {
+      "id": "trailing-newline",
+      "name": "ledger-api-deployer",
+      "description": "Deploy account of ledger-api\n",
+      "display_name": null,
+      "handover": "project-owned",
+      "live_description": "[project-owned] Deploy account of ledger-api",
+      "live_display_name": null
+    },
+    {
+      "id": "exactly-240-bytes",
+      "name": "reports-api-run",
+      "description": "Runtime account of reports-api — nightly reports for the finance team; abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefg",
+      "display_name": null,
+      "handover": "project-owned",
+      "live_description": "[project-owned] Runtime account of reports-api — nightly reports for the finance team; abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefg",
+      "live_display_name": null
+    },
+    {
+      "id": "241-bytes-refused",
+      "name": "reports-api-run",
+      "description": "Runtime account of reports-api — nightly reports for the finance team; abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgk",
+      "display_name": null,
+      "handover": "project-owned",
+      "refused_bytes": 241
+    },
+    {
+      "id": "derived-starter",
+      "name": "nightly-sweep-invoker",
+      "description": "Starter account of Cloud Run job nightly-sweep (standard kind starter; derived by the register, do not edit)",
+      "display_name": null,
+      "handover": "project-owned",
+      "job": "nightly-sweep",
+      "live_description": "[project-owned] Starter account of Cloud Run job nightly-sweep (standard kind starter; derived by the register, do not edit)",
+      "live_display_name": null
+    },
+    {
+      "id": "withdrawn-deployer",
+      "name": "payments-api-deployer",
+      "description": "Deploy account of payments-api; owned by the payments team",
+      "display_name": null,
+      "handover": "withdrawn",
+      "live_description": "Deploy account of payments-api; owned by the payments team",
+      "live_display_name": null
+    }
+  ]
+}

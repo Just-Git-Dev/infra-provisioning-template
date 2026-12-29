@@ -412,6 +412,195 @@ def grantable_roles(strict=True):
     return roles
 
 
+# ── account set: a project role for EVERY service account of a project ───────
+# `project.account_set_roles` (absent = the set is neither read nor written; `[]` = this config owns
+# the set and wants no role on it). Its own allow-list sits in the config root beside grantable-roles.txt.
+ACCOUNT_SET_ROLES = "account_set_roles"
+
+_PLANNED_REMOVALS = set()   # (member or email, role) a dry-run prune planned to remove
+
+
+def _account_set_allow_path():
+    return os.path.join(core.config_root(), "bootstrap", "account-set-grantable-roles.txt")
+
+
+def account_set_grantable_roles():
+    """Roles that may be declared for an account set: the config root's
+    `bootstrap/account-set-grantable-roles.txt`, read like grantable_roles(). Missing file: fatal."""
+    path = _account_set_allow_path()
+    if not os.path.exists(path):
+        sys.exit(f"{path} not found: project.account_set_roles needs the config root's "
+                 f"account-set-grantable-roles.txt (set --config-root / $PROVISION_CONFIG_ROOT)")
+    roles = set()
+    with open(path) as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                roles.add(_qualify(line))
+    return roles
+
+
+def _account_set_member(project):
+    """Every service account of one project, as an allow-policy member."""
+    return (f"principalSet://cloudresourcemanager.googleapis.com/projects/"
+            f"{_project_number(project)}/type/ServiceAccount")
+
+
+def _account_set_roles(cfg):
+    """None when the key is absent, else the qualified roles (possibly empty)."""
+    project = cfg.get("project") or {}
+    if ACCOUNT_SET_ROLES not in project:
+        return None
+    return [_qualify(r) for r in project[ACCOUNT_SET_ROLES]]
+
+
+def _validate_account_set_roles(cfg):
+    project = cfg.get("project") or {}
+    if ACCOUNT_SET_ROLES not in project:
+        return
+    value = project[ACCOUNT_SET_ROLES]
+    if (not isinstance(value, list) or not all(isinstance(r, str) and r for r in value)
+            or len(set(value)) != len(value)):
+        sys.exit(f"project.account_set_roles must be a list of unique role names, got {value!r}")
+    for item in value:
+        if item.startswith("capability:"):
+            sys.exit(f"project.account_set_roles: {item!r} is a capability; name each role")
+    allowed = account_set_grantable_roles()
+    for role in map(_qualify, value):
+        if role not in allowed:
+            sys.exit(f"project.account_set_roles: {role} is not in bootstrap/account-set-grantable-roles.txt")
+    grantable = grantable_roles() if value else set()
+    for role in map(_qualify, value):
+        if role not in grantable:
+            sys.exit(f"project.account_set_roles: {role} is not in bootstrap/grantable-roles.txt, so the "
+                     f"provisioner could not bind it")
+
+
+# ── hand-over: `handover` on a service_accounts entry ────────────────────────
+# The engine writes the project-owned mark once, on an account that already exists, so the project's
+# own automation accepts it. The text is written exactly: no provenance suffix, never clipped.
+HANDOVER = "handover"
+HANDOVER_VALUES = ("project-owned", "withdrawn")
+HANDOVER_DEPLOYER = "handover_deployer"
+HANDOVER_LIMIT_BYTES = 240          # Google allows 256 and the mark takes 16
+_HANDOVER_DISPLAY_NAME_MAX = 100
+
+
+def _handover_text(description, withdrawn=False):
+    text = description.rstrip("\n")
+    return text if withdrawn else PROJECT_OWNED_MARKER + text
+
+
+def _check_handover_display_name(who, field, block):
+    if "display_name" not in block:
+        return
+    value = block["display_name"]
+    if (not isinstance(value, str) or not value
+            or len(value.encode("utf-8")) > _HANDOVER_DISPLAY_NAME_MAX):
+        sys.exit(f"{who}: {field} must be a non-empty string of at most 100 bytes")
+
+
+def _check_handover_description(who, field, value):
+    if not isinstance(value, str) or not value.rstrip("\n"):
+        sys.exit(f"{who}: handover needs a {field} (the register's text, byte for byte)")
+    mark = PROJECT_OWNED_MARKER.strip()
+    if value.startswith(mark):
+        sys.exit(f"{who}: a handover {field} may not start with '{mark}': the engine adds the marker")
+    size = len(value.encode("utf-8"))
+    if size > HANDOVER_LIMIT_BYTES:
+        sys.exit(f"{who}: handover {field} is {size} bytes, the limit is 240 (Google allows 256 and the "
+                 f"marker takes 16); the engine never cuts a hand-over text")
+    text = value.rstrip("\n")
+    if text != text.strip() or not text.isprintable():
+        sys.exit(f"{who}: a handover {field} may not begin or end with white space or hold a control "
+                 f"character")
+
+
+def _validate_handover(cfg):
+    sas = cfg.get("service_accounts") or []
+    declared = {sa.get("name") for sa in sas}
+    for sa in sas:
+        who = f"service account {sa.get('name')!r}"
+        if HANDOVER not in sa:
+            if "display_name" in sa:
+                sys.exit(f"{who}: display_name is read only on an entry with handover")
+            if HANDOVER_DEPLOYER in sa:
+                sys.exit(f"{who}: handover_deployer needs handover and deployed_by on the same entry")
+            continue
+        value = sa[HANDOVER]
+        if value not in HANDOVER_VALUES:
+            sys.exit(f"{who}: handover must be 'project-owned' or 'withdrawn', got {value!r}")
+        if _retired(sa):
+            sys.exit(f"{who}: handover is not valid on a retire: true entry")
+        if "wif_repos" in sa or "wif_subjects" in sa:
+            sys.exit(f"{who}: handover is not valid on an account with a GitHub sign-in "
+                     f"(wif_repos / wif_subjects)")
+        if _project_owned(cfg):
+            sys.exit(f"project.accounts is project-owned: {who} carries handover. Apply the hand-over "
+                     f"first, then remove the entry and set the mode.")
+        _check_handover_description(who, "description", sa.get("description"))
+        _check_handover_display_name(who, "display_name", sa)
+        deployers = sa.get("deployed_by") or []
+        if HANDOVER_DEPLOYER in sa and not deployers:
+            sys.exit(f"{who}: handover_deployer needs handover and deployed_by on the same entry")
+        if isinstance(deployers, list) and len(deployers) > 1:
+            sys.exit(f"{who}: handover needs exactly one deployed_by account, got: {', '.join(deployers)}")
+        _deployed_by(sa)   # exactly [<d>-deployer] on <d>-run, checked before the mark is written
+        if not deployers:
+            continue
+        block = sa.get(HANDOVER_DEPLOYER)
+        if not isinstance(block, dict):
+            sys.exit(f"{who}: handover with deployed_by needs handover_deployer: {{description, display_name}}")
+        if set(block) - {"description", "display_name"}:
+            sys.exit(f"{who}: handover_deployer may hold only description and display_name, got "
+                     f"{sorted(block)}")
+        for deployer in deployers:
+            if deployer in declared:
+                sys.exit(f"{who}: handover_deployer names {deployer!r}, which is also declared in "
+                         f"service_accounts; give that entry its own handover")
+        _check_handover_description(who, "handover_deployer.description", block.get("description"))
+        _check_handover_display_name(who, "handover_deployer.display_name", block)
+
+
+def _no_hand_over_account(name, project):
+    return (f"handover: service account {name} does not exist in {project}: a hand-over marks an "
+            f"existing account, it never creates one")
+
+
+def _check_hand_over_accounts(cfg, project):
+    """Every account a hand-over will write exists. Reads only, and only for entries with handover."""
+    for sa in cfg.get("service_accounts") or []:
+        if not sa.get(HANDOVER):
+            continue
+        for name in [sa["name"]] + list(sa.get("deployed_by") or []):
+            if not sa_gout(["iam", "service-accounts", "describe", sa_email(name, project),
+                            "--format=value(email)"], project):
+                sys.exit(_no_hand_over_account(name, project))
+
+
+def _hand_over(name, email, want_description, want_display_name, project, verb):
+    """Write the exact hand-over text on an account that EXISTS; never creates one. A display name is
+    written and compared only when one is given. Read as JSON: a blank display name shifts the columns
+    of the tab form."""
+    raw = sa_gout(["iam", "service-accounts", "describe", email,
+                   "--format=json(displayName,description)"], project)
+    if not raw:
+        sys.exit(_no_hand_over_account(name, project))
+    try:
+        live = json.loads(raw)
+    except ValueError:
+        live = None
+    if not isinstance(live, dict):
+        sys.exit(f"handover: the live metadata of {name} is not readable")
+    if (live.get("description", "") == want_description
+            and (want_display_name is None or live.get("displayName", "") == want_display_name)):
+        c("ok", f"sa {email} (handed over)")
+        return
+    extra = [f"--display-name={want_display_name}"] if want_display_name is not None else []
+    do(["iam", "service-accounts", "update", email, f"--description={want_description}"] + extra,
+       project, f"  {verb} {email}")
+
+
 # ── retirement: `retire: true` marks an SA for deletion by the --retire mode ───
 # A retired entry is a TOMBSTONE: it may carry only these keys, so no handler can bind to it.
 _RETIRE_KEYS = {"name", "retire", "description", "reason"}
@@ -503,6 +692,11 @@ def ensure_service_accounts(cfg, project):
         purpose = sa.get("description", "")
         want_dn = _clip(purpose or name, _DISPLAY_NAME_MAX)
         want_desc = _described(purpose)
+        if sa.get(HANDOVER) == "project-owned":
+            _hand_over(name, email, _handover_text(purpose), sa.get("display_name"), project, "hand over")
+            _ensure_project_roles(project, name, email, roles)
+            _ensure_deployer_handover(sa, project)
+            continue
         # TAB-separated, and deliberately NOT a custom delimiter: gcloud silently IGNORES
         # `value[delimiter=<control char>]` and falls back to a tab, so splitting on the
         # requested delimiter never matched, every SA compared as drifted, and the reconcile
@@ -510,6 +704,14 @@ def ensure_service_accounts(cfg, project):
         # partitioning on the FIRST one keeps any tab inside a description with the description.
         live = sa_gout(["iam", "service-accounts", "describe", email,
                      "--format=value(displayName,description)"], project)
+        if sa.get(HANDOVER) and not live:
+            sys.exit(_no_hand_over_account(name, project))
+        if live and HANDOVER not in sa and not _project_owned(cfg):
+            # The tab form shifts when the display name is blank: the description is then all of it.
+            have_dn, tab, have_desc = live.partition("\t")
+            if (have_desc if tab else have_dn).startswith(PROJECT_OWNED_MARKER):
+                sys.exit(f"service account {name!r} is marked [project-owned] but its entry has no "
+                         f"handover: set handover to project-owned or withdrawn")
         if live:
             # RECONCILE, don't just create. Metadata used to be written at create only, so a
             # config `description:` edit never reached GCP and displayNames silently went
@@ -529,15 +731,49 @@ def ensure_service_accounts(cfg, project):
                project, f"create sa {email}")
             if not core.DRY:
                 _CREATED.add(email)     # binds naming it may now race its propagation (see _bind_retrying)
-        # One role per call — never a batch. A capability expanding to N roles emits N
-        # calls for the hasOnly() reason spelled out above _expand_roles.
-        for role in roles:
-            require_role_exists(role)
-            if sa_has_role(project, email, role):
-                c("ok", f"  role {role}")
-            else:
-                bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
-                    f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
+        _ensure_project_roles(project, name, email, roles)
+        _ensure_deployer_handover(sa, project)
+    _ensure_account_set_roles(cfg, project)
+
+
+def _ensure_project_roles(project, name, email, roles):
+    # One role per call — never a batch. A capability expanding to N roles emits N
+    # calls for the hasOnly() reason spelled out above _expand_roles.
+    for role in roles:
+        require_role_exists(role)
+        if sa_has_role(project, email, role):
+            c("ok", f"  role {role}")
+        else:
+            bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
+                f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
+
+
+def _ensure_deployer_handover(sa, project):
+    """The text of each account named in `deployed_by` on a handed-over (or withdrawn) entry."""
+    if not sa.get(HANDOVER):
+        return
+    withdrawn = sa[HANDOVER] == "withdrawn"
+    block = sa.get(HANDOVER_DEPLOYER) or {}
+    for deployer in sa.get("deployed_by") or []:
+        _hand_over(deployer, sa_email(deployer, project),
+                   _handover_text(block["description"], withdrawn), block.get("display_name"), project,
+                   "withdraw hand-over of" if withdrawn else "hand over")
+
+
+def _ensure_account_set_roles(cfg, project):
+    roles = _account_set_roles(cfg)
+    if not roles:
+        return
+    member = _account_set_member(project)
+    held = _project_member_bindings(project, member)
+    for role in roles:
+        require_role_exists(role)
+        if None in held.get(role, ()):
+            c("ok", f"account set: {role}")
+        else:
+            bind(["projects", "add-iam-policy-binding", project, f"--member={member}",
+                  f"--role={role}", "--condition=None"], project,
+                 f"bind {role} → every service account of {project} (account set)")
 
 
 def ensure_wif(cfg, project):
@@ -988,7 +1224,8 @@ def resource_policy(kind, ref, project):
 def ensure_resource_roles(cfg, project):
     print("resource_roles:")
     declared = _declared_resource_roles(cfg, project)
-    if not declared:
+    used_by = _kms_used_by(cfg)
+    if not declared and not used_by:
         c("skip", "no resource_roles declared")
         return
     for sa_name, kind, name, ref, roles in declared:
@@ -1020,6 +1257,65 @@ def ensure_resource_roles(cfg, project):
                 bind(spec["args"]("add-iam-policy-binding", ref, project) +
                    [f"--member={member}", f"--role={role}"],
                    project, f"  bind {role} on {spec['noun']} {name} → {sa_name}")
+    if used_by:
+        _ensure_kms_used_by(cfg, project, used_by, declared)
+
+
+def _check_used_by_names(cfg, project, used_by):
+    """Each name is declared (not retired) or a live marked account; the list is read only if needed."""
+    ours = {sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
+    accounts = None
+    for kid, names in used_by.items():
+        for name in names:
+            if name in ours:
+                continue
+            accounts = dict(_account_list(project)) if accounts is None else accounts
+            if not accounts.get(sa_email(name, project), "").startswith(PROJECT_OWNED_MARKER):
+                sys.exit(f"baseline: kms {kid} used_by names {name!r}, which is neither declared in "
+                         f"service_accounts nor a live account marked [project-owned]")
+
+
+def _ensure_kms_used_by(cfg, project, used_by, declared):
+    """Bind KMS_USER_ROLE for every `used_by` name, and warn about a holder of this project that
+    nothing names. Every name is checked before the first bind."""
+    _check_used_by_names(cfg, project, used_by)
+    spec = _RESOURCE_KINDS["kms_keys"]
+    owned = {sa_email(sa["name"], project) for sa in cfg.get("service_accounts") or []}
+    rr_keys = {res for _sa, kind, res, _ref, _roles in declared if kind == "kms_keys"}
+    # every baseline key, so that a key whose last name was removed is still looked at
+    for kid in _baseline(cfg)[1]:
+        names = used_by.get(kid, [])
+        ref = spec["ref"](kid, project)
+        live = _describe_created(spec["args"]("describe", ref, project), ref)
+        if not live:
+            if not names:
+                continue
+            if not core.DRY:
+                raise SystemExit(f"resource_roles: {spec['noun']} {kid!r} does not exist in {project}."
+                                 + _waited_note(ref))
+        # not live in a dry run: the baseline step of THIS run creates it, so plan the bind
+        holders = {m for r, m in resource_policy("kms_keys", ref, project)
+                   if r == KMS_USER_ROLE} if live else set()
+        require_role_exists(KMS_USER_ROLE)
+        for name in names:
+            member = f"serviceAccount:{sa_email(name, project)}"
+            if member in holders:
+                c("ok", f"  KMS key {kid}: {KMS_USER_ROLE} → {name} (baseline used_by)")
+            else:
+                bind(spec["args"]("add-iam-policy-binding", ref, project)
+                     + [f"--member={member}", f"--role={KMS_USER_ROLE}"], project,
+                     f"  bind {KMS_USER_ROLE} on KMS key {kid} → {name} (baseline used_by)")
+        named = {f"serviceAccount:{sa_email(n, project)}" for n in names}
+        named |= {f"serviceAccount:{sa_email(sa_name, project)}"
+                  for sa_name, kind, res, _ref, _roles in declared if (kind, res) == ("kms_keys", kid)}
+        for member in sorted(holders - named):
+            if member.startswith("serviceAccount:") and member.endswith(f"@{project}.iam.gserviceaccount.com"):
+                how = ("`--prune resource_roles` removes it: the account is declared here and the key is "
+                       "named under resource_roles.kms_keys"
+                       if kid in rr_keys and member.split(":", 1)[1] in owned
+                       else "the engine never removes it; a person does")
+                print(f"::warning::resource_roles: KMS key {kid}: {member} holds {KMS_USER_ROLE} but no "
+                      f"used_by or kms_keys line names it ({how})")
 
 
 def prune_resource_roles(cfg, project):
@@ -1043,6 +1339,9 @@ def prune_resource_roles(cfg, project):
     owned = {sa_email(sa["name"], project) for sa in cfg.get("service_accounts", [])}
     wanted = {(kind, name, role, f"serviceAccount:{sa_email(sa_name, project)}")
               for sa_name, kind, name, _ref, roles in declared for role in roles}
+    # a `used_by` line is declared too, or a key named under resource_roles would lose it
+    wanted |= {("kms_keys", kid, KMS_USER_ROLE, f"serviceAccount:{sa_email(n, project)}")
+               for kid, names in _kms_used_by(cfg).items() for n in names}
     seen, extra = set(), False
     for _sa_name, kind, name, ref, _roles in declared:
         if (kind, name) in seen:          # a resource may be named by several SAs
@@ -1703,7 +2002,8 @@ def _resource_bindings(kind, ref, project):
     return out
 
 
-_LIST_PARTIAL_MARKER = "Failed to list repositories"
+# gcloud turns a location that does not answer into a stderr WARNING, a short result and exit 0.
+_LIST_PARTIAL_MARKERS = ("Failed to list repositories", "Cloud Run regions did not respond")
 
 
 def gout_strict(args):
@@ -1711,10 +2011,11 @@ def gout_strict(args):
     `artifacts repositories list` turns a location's HTTP 5xx into a stderr WARNING
     ("Failed to list repositories for project …") plus an empty result, exit 0
     (googlecloudsdk command_lib/artifacts/util.py ListLocationRepos) — a short list that would
-    otherwise read as "nothing to remove"."""
+    otherwise read as "nothing to remove". `run jobs list` does the same for a region
+    ("The following Cloud Run regions did not respond", api_lib/run/global_methods.py)."""
     def run():
         r = gcloud(args, check=True)
-        if _LIST_PARTIAL_MARKER in (r.stderr or ""):
+        if any(m in (r.stderr or "") for m in _LIST_PARTIAL_MARKERS):
             sys.exit(f"read incomplete (gcloud skipped a location): {' '.join(args)}\n"
                      f"{r.stderr.strip()}")
         return r.stdout
@@ -1890,9 +2191,16 @@ def _baseline(cfg):
     ids, rotation = [], {}
     for entry in kms:
         if isinstance(entry, dict):
-            if "id" not in entry or set(entry) - {"id", "rotation"}:
-                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation`, nothing else")
+            if "id" not in entry or set(entry) - {"id", "rotation", KMS_USED_BY}:
+                sys.exit(f"baseline: kms entry {entry!r} must have `id` and may have `rotation` and "
+                         f"`used_by`, nothing else")
             kid = entry["id"]
+            if KMS_USED_BY in entry:
+                used = entry[KMS_USED_BY]
+                if (not isinstance(used, list) or not used
+                        or not all(isinstance(n, str) and n for n in used) or len(set(used)) != len(used)):
+                    sys.exit(f"baseline: kms {kid!r} used_by must be a non-empty list of unique service "
+                             f"account names, got {used!r}")
             if "rotation" in entry:
                 rot = entry["rotation"]
                 m = re.fullmatch(r"([0-9]+)d", rot) if isinstance(rot, str) else None
@@ -1914,6 +2222,31 @@ def _baseline(cfg):
     if missing:
         sys.exit(f"baseline: `apis` must also list {missing} (ADR-016 decision 2)")
     return list(dict.fromkeys(apis)), list(dict.fromkeys(kms)), rotation
+
+
+# A key names the accounts that use it. Bound by the resource_roles handler, not by baseline: baseline
+# runs before service_accounts creates a declared account. Adds only.
+KMS_USED_BY = "used_by"
+KMS_USER_ROLE = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+
+
+def _kms_used_by(cfg):
+    """{key id: [service account names]} for the baseline keys that carry `used_by`."""
+    if _baseline(cfg) is None:
+        return {}
+    out = {}
+    for entry in cfg["baseline"].get("kms") or []:
+        if isinstance(entry, dict) and KMS_USED_BY in entry:
+            names = out.setdefault(entry["id"], [])
+            names += [n for n in entry[KMS_USED_BY] if n not in names]
+    return out
+
+
+def _carries_used_by(cfg):
+    """Whether some kms entry has `used_by`, read from the raw config without validating it."""
+    baseline = cfg.get("baseline")
+    kms = baseline.get("kms") if isinstance(baseline, dict) else None
+    return isinstance(kms, list) and any(isinstance(e, dict) and KMS_USED_BY in e for e in kms)
 
 
 def _baseline_keys(cfg):
@@ -2049,6 +2382,7 @@ def _remove_binding(project, email, role, who):
 
 
 def prune_service_accounts(cfg, project):
+    _PLANNED_REMOVALS.clear()
     print("prune service_accounts:")
     validate_retired(cfg)
     allow = None
@@ -2080,6 +2414,62 @@ def prune_service_accounts(cfg, project):
                 # for a human; not a mutation, but the prune fails at the end.
                 c("err", f"{name}: stray {role} (provisioner cannot remove — IP3)")
                 core.STRAY.append(f"{name}: {role}")
+    _prune_account_set_roles(cfg, project)
+    _prune_project_made_roles(cfg, project)
+
+
+def _prune_project_made_roles(cfg, project):
+    """In the project-owned mode a project-made account may hold no project role: remove the direct,
+    unconditional, grantable ones. Roles of declared and unmarked accounts are not touched here."""
+    names = sorted(_project_made_names(cfg, project))
+    if not _project_owned(cfg):
+        return
+    bindings = _project_policy_bindings(project, "prune service_accounts") if names else []
+    allow, held_any = None, False
+    for name in names:
+        email, who = sa_email(name, project), f"{name} (project-made)"
+        held = sorted({(str(b.get("role")), (b.get("condition") or {}).get("title"), bool(b.get("condition")))
+                       for b in bindings if f"serviceAccount:{email}" in (b.get("members") or [])}, key=str)
+        for role, title, conditional in held:
+            held_any = True
+            if conditional:
+                c("skip", f"{who}: conditional binding {role} ({title}) not engine-owned, kept")
+                continue
+            allow = grantable_roles() if allow is None else allow
+            if role in allow:
+                _remove_binding(project, email, role, who)
+                if core.DRY:
+                    _PLANNED_REMOVALS.add((email, role))
+            else:
+                c("err", f"{who}: stray {role} (provisioner cannot remove — IP3)")
+                core.STRAY.append(f"{who}: {role}")
+    if not held_any:
+        c("ok", f"project-made ({len(names)}): no project roles")
+
+
+def _prune_account_set_roles(cfg, project):
+    """Remove the account-set roles the key no longer lists. Only THIS project's set is touched."""
+    want = _account_set_roles(cfg)
+    if want is None:
+        return
+    member = _account_set_member(project)
+    held = _project_member_bindings(project, member)
+    allow = None
+    for role in sorted(held):
+        if held[role] - {None}:
+            c("skip", f"account set: conditional binding {role} not engine-owned, kept")
+        if None not in held[role] or role in want:
+            continue
+        allow = grantable_roles() if allow is None else allow
+        if role in allow:
+            undo(["projects", "remove-iam-policy-binding", project, f"--member={member}",
+                  f"--role={role}", "--condition=None"], project,
+                 f"unbind {role} from every service account of {project} (account set)")
+            if core.DRY:
+                _PLANNED_REMOVALS.add((member, role))
+        else:
+            c("err", f"account set: stray {role} (provisioner cannot remove — IP3)")
+            core.STRAY.append(f"account set: {role}")
 
 
 def provisioner_identity(cfg, project):
@@ -2352,6 +2742,32 @@ def _sa_audit_findings(cfg, project, strict=True, live=None):
     return findings, examined
 
 
+def _unknown_accounts(cfg, project, listed):
+    """[(name, description)] of the listed accounts config does not know (see _orphan_findings)."""
+    suffix = f"@{project}.iam.gserviceaccount.com"
+    sas = cfg.get("service_accounts") or []
+    known = {sa["name"] for sa in sas} | {PROVISIONER_SA}
+    known.add(provisioner_identity(cfg, project)[0].split("@")[0])
+    for sa in sas:
+        known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
+    out = []
+    for e, desc in listed:
+        name = e[:-len(suffix)] if e.endswith(suffix) else None
+        if name is not None and not name.startswith("firebase-adminsdk") and name not in known:
+            out.append((name, desc))
+    return out
+
+
+def _project_made_names(cfg, project, listed=None):
+    """The accounts the project's own automation made: the project-owned mode, unknown to config,
+    marked. One selection for the audit and the prune."""
+    if not _project_owned(cfg):
+        return []
+    listed = _account_list(project) if listed is None else listed
+    return [name for name, desc in _unknown_accounts(cfg, project, listed)
+            if desc.startswith(PROJECT_OWNED_MARKER)]
+
+
 def _orphan_findings(cfg, project, live):
     """Live SAs of this project that config does not know. KNOWN = declared, `retire: true`
     (even while still live), named in a `deployed_by` list (a project-made deployer), or the
@@ -2359,11 +2775,6 @@ def _orphan_findings(cfg, project, live):
     agents, the default compute and App Engine SAs live under other domains) and
     `firebase-adminsdk-*`. Prints how many live SAs it listed so a silent zero is visible."""
     suffix = f"@{project}.iam.gserviceaccount.com"
-    sas = cfg.get("service_accounts") or []
-    known = {sa["name"] for sa in sas} | {PROVISIONER_SA}
-    known.add(provisioner_identity(cfg, project)[0].split("@")[0])
-    for sa in sas:
-        known.update(d for d in (sa.get("deployed_by") or []) if isinstance(d, str))
     listed = _account_list(project)
     if not listed and live:
         # A project where a declared SA was just proven live (`live`) cannot list zero: that is a
@@ -2373,17 +2784,13 @@ def _orphan_findings(cfg, project, live):
                  f"{len(live)} declared service account(s) exist — the read is not trustworthy, "
                  f"so the orphan check proves nothing")
     owned = _project_owned(cfg)
-    made, orphans, marked_orphans = [], [], set()
-    for e, desc in listed:
-        name = e[:-len(suffix)] if e.endswith(suffix) else None
-        if name is None or name.startswith("firebase-adminsdk") or name in known:
-            continue
-        marked = desc.startswith(PROJECT_OWNED_MARKER)
-        if owned and marked:
-            made.append(name)       # the project made it; this engine does not read its policy
+    made = _project_made_names(cfg, project, listed)    # this engine does not read their policy
+    orphans, marked_orphans = [], set()
+    for name, desc in _unknown_accounts(cfg, project, listed):
+        if name in made:
             continue
         orphans.append(name)
-        if marked:
+        if desc.startswith(PROJECT_OWNED_MARKER):
             marked_orphans.add(name)
     if owned:
         if made:
@@ -2391,7 +2798,13 @@ def _orphan_findings(cfg, project, live):
                     f"not examined here")
         else:
             c("skip", "project-made (0)")
-    role_findings = _project_made_roles(project, [n + suffix for n in sorted(made)])
+    set_roles, declared = _account_set_roles(cfg), None
+    if set_roles is not None:
+        member = _account_set_member(project) if set_roles else None
+        declared = {(member, r) for r in set_roles}
+    role_findings = []
+    if owned or declared is not None:
+        role_findings = _project_made_roles(project, [n + suffix for n in sorted(made)], declared)
     for f in role_findings:
         c("err", f)
     mark = PROJECT_OWNED_MARKER.strip()
@@ -2406,7 +2819,8 @@ def _orphan_findings(cfg, project, live):
             c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any deployed_by")
     print(f"sa_audit: listed {len(listed)} live service account(s), "
           + (f"{len(made)} project-made, {len(role_findings)} project-role finding(s), "
-             if owned else "") + f"{len(orphans)} orphan(s)")
+             if owned else f"{len(role_findings)} project-role finding(s), " if declared is not None else "")
+          + f"{len(orphans)} orphan(s)")
     return role_findings + [(f"orphan SA {n} (marked {mark}: set project.accounts: {PROJECT_OWNED} if the project "
              f"makes its own accounts; do not declare it here)" if n in marked_orphans else
              f"orphan SA {n} (declare it, or mark it retire: true)") for n in orphans]
@@ -2416,15 +2830,8 @@ def _orphan_findings(cfg, project, live):
 _SA_SET = re.compile(r"principalSet://cloudresourcemanager\.googleapis\.com/projects/[^/]+/type/ServiceAccount")
 
 
-def _project_made_roles(project, emails):
-    """Findings for every project-level role a project-made account holds, conditional bindings
-    included, and a role given to the set of all service accounts of a project (principalSet ...
-    /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
-    the project policy, and only when there is a project-made account; an unreadable policy is a
-    failure, never "holds none". Roles through a group, at folder or organization level or on a
-    resource are not read (a stated limit)."""
-    if not emails:
-        return []
+def _project_policy_bindings(project, who):
+    """The bindings of the project policy; an unreadable policy exits, it is never "grants nothing"."""
     raw = gout(["projects", "get-iam-policy", project, "--format=json"], project)
     try:
         policy = json.loads(raw) if raw.strip() else None
@@ -2437,14 +2844,40 @@ def _project_made_roles(project, emails):
             isinstance(b, dict) and (b.get("members") is None or (
                 isinstance(b["members"], list) and all(isinstance(m, str) for m in b["members"])))
             for b in bindings)):
-        sys.exit(f"sa_audit: the project policy of {project} could not be read")
-    held = set()
+        sys.exit(f"{who}: the project policy of {project} could not be read")
+    return bindings
+
+
+def _project_made_roles(project, emails, declared=None):
+    """Findings for every project-level role a project-made account holds, conditional bindings
+    included, and a role given to the set of all service accounts of a project (principalSet ...
+    /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
+    the project policy, and only when there is a project-made account; an unreadable policy is a
+    failure, never "holds none". Roles through a group, at folder or organization level or on a
+    resource are not read (a stated limit).
+
+    `declared`: None when `project.account_set_roles` is absent; else the (set member, role) pairs
+    the config declares, which are no finding when held without a condition."""
+    if not emails and declared is None:
+        return []
+    bindings = _project_policy_bindings(project, "sa_audit")
+    held, conditional = set(), set()
     for b in bindings:
         for m in b.get("members") or []:
+            if b.get("condition"):
+                conditional.add((m.split(":", 1)[1] if m.startswith("serviceAccount:") else m, str(b.get("role"))))
             if m.startswith("serviceAccount:") and m.split(":", 1)[1] in emails:
                 held.add((m.split(":", 1)[1], str(b.get("role"))))
-            elif _SA_SET.fullmatch(m):
+            elif _SA_SET.fullmatch(m) and not (
+                    declared and (m, str(b.get("role"))) in declared and not b.get("condition")):
                 held.add((m, str(b.get("role"))))
+    if core.DRY:
+        # Only what the prune of THIS run planned to remove (filled by prune_service_accounts).
+        left = (held & _PLANNED_REMOVALS) - conditional
+        if left:
+            c("skip", "dry run: not counted, the prune above removes them when applied: "
+                      + "; ".join(f"{who} {role}" for who, role in sorted(left)))
+            held -= left
     return [f"project-made SA {e} holds project role {r}, which no config grants: remove it; a "
             f"project-made account may hold no project role" for e, r in sorted(held)]
 
@@ -2745,6 +3178,90 @@ HANDLERS["sa_audit"] = report_service_accounts
 HANDLERS["secret_audit"] = report_secret_policies
 
 
+# ── job_audit: the access lists of Cloud Run jobs (read-only, run only when NAMED) ──
+_STARTER_ROLES = ("roles/run.jobsExecutor", "roles/run.jobsExecutorWithOverrides")
+
+
+def _job_list(project):
+    """[(region, name)] of every Cloud Run job, sorted. An unreadable list exits, never "none"."""
+    raw = gout_strict(["run", "jobs", "list", "--project", project, "--format=json(metadata.name,metadata.labels)"])
+    try:
+        jobs = [(j["metadata"]["labels"]["cloud.googleapis.com/location"], j["metadata"]["name"])
+                for j in _json_list(json.loads(raw))]
+        if not all(isinstance(v, str) for job in jobs for v in job):
+            raise ValueError("not a string")
+    except (ValueError, KeyError, TypeError):
+        sys.exit(f"job_audit: the Job list of {project} is not a readable JSON list")
+    return sorted(jobs)
+
+
+def _json_list(value):
+    if not isinstance(value, list):
+        raise ValueError("not a list")
+    return value
+
+
+def _job_lines(region, name, project):
+    """[(role, member, conditional)] of one job. Read as JSON: the csv form of resource_policy cannot
+    show a condition and reads a vanished job as an empty list."""
+    raw = gout_strict(["run", "jobs", "get-iam-policy", name, "--region", region, "--project", project,
+                       "--format=json"])
+    try:
+        policy = json.loads(raw)
+        if not isinstance(policy, dict):
+            raise ValueError("not an object")
+        return sorted({(str(b["role"]), str(m), bool(b.get("condition")))
+                       for b in _json_list(policy.get("bindings", []))
+                       for m in _json_list(b["members"])})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        sys.exit(f"job_audit: the access list of Cloud Run job {region}/{name} is not readable")
+
+
+def audit_run_jobs(cfg, project):
+    """Every access line on every Cloud Run job must be declared under `resource_roles.run_jobs`, or
+    (in the project-owned mode) be the job's own marked starter account. Mutates nothing."""
+    print("audit job_audit:")
+    enabled = gout(["services", "list", "--enabled", "--format=value(config.name)"], project).split()
+    if not enabled:
+        sys.exit(f"job_audit: the enabled-API list of {project} came back empty: the read is not "
+                 f"trustworthy, so the audit proves nothing")
+    if "run.googleapis.com" not in enabled:
+        c("skip", f"the Cloud Run Admin API (run.googleapis.com) is off in {project}: a project "
+                  f"without it can hold no Job")
+        print(f"job_audit: examined 0 Job(s) in {project}: the Cloud Run Admin API is off")
+        return
+    declared = {(name, role, f"serviceAccount:{sa_email(sa_name, project)}")
+                for sa_name, kind, name, _ref, roles in _declared_resource_roles(cfg, project)
+                if kind == "run_jobs" for role in roles}
+    jobs, accounts, findings = _job_list(project), None, []
+    for region, name in jobs:
+        lines, bad = _job_lines(region, name, project), 0
+        starter = sa_email(f"{name}-invoker", project)
+        for role, member, conditional in lines:
+            if not conditional and (f"{region}/{name}", role, member) in declared:
+                continue
+            if (not conditional and _project_owned(cfg) and role in _STARTER_ROLES
+                    and member == f"serviceAccount:{starter}"):
+                accounts = dict(_account_list(project)) if accounts is None else accounts
+                if accounts.get(starter, "").startswith(PROJECT_OWNED_MARKER):
+                    continue
+            finding = (f"UNDECLARED on Cloud Run job {region}/{name}: {member} holds {role}"
+                       + (" under an IAM condition" if conditional else ""))
+            c("err", finding)
+            print(f"::warning::job_audit {finding}")
+            findings.append(finding)
+            bad += 1
+        if not bad:
+            c("ok", f"Cloud Run job {region}/{name}: {len(lines)} line(s), all declared")
+    print(f"job_audit: examined {len(jobs)} Job(s) in {project}, {len(findings)} finding(s)")
+    if findings:
+        sys.exit("job audit FAILED, undeclared lines: " + "; ".join(findings))
+
+
+# Run only when `--only` names them, with or without --prune (provision.run). Read-only.
+NAMED_ONLY = {"job_audit": audit_run_jobs}
+
+
 # ── retire (the ONLY deleting mode) ──────────────────────────────────────────
 # `--retire` runs this registry and nothing else: no add handler, no pruner. Deleting an identity
 # is not reversible past 30 days, so it is its own mode with its own gate, and no add or prune
@@ -2813,7 +3330,9 @@ def context(target):
 def validate(target):
     """Config-shape check the CLI runs BEFORE preflight, so every mode (even `--only wif`)
     refuses a malformed `retire: true` entry, and a bad `project.accounts`."""
+    _validate_handover(target)     # first: a retired entry with handover gets the hand-over text
     validate_retired(target)
+    _validate_account_set_roles(target)
     project = target.get("project") or {}
     if "accounts" not in project:
         return
@@ -2928,6 +3447,12 @@ def preflight(project):
     target = _TARGETS.get(project)
     if ok and target and _project_owned(target):
         _refuse_remade_tombstones(target, project)
+    if ok and target:
+        # before any handler writes, so that a run does not stop half way
+        _check_hand_over_accounts(target, project)
+        # only then: _kms_used_by validates the whole baseline block, which other modes never did
+        if _carries_used_by(target):
+            _check_used_by_names(target, project, _kms_used_by(target))
     return ok
 
 
