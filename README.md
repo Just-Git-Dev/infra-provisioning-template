@@ -452,7 +452,13 @@ Without the key nothing changes.
   grants: remove it; a project-made account may hold no project role`. A role given to the set of
   all service accounts of a project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`)
   is a line with that member in place of the email. It warns in a dry-run and an apply and fails
-  `--prune`; nothing is removed. An unreadable policy (not JSON, no `bindings` list) exits, never
+  `--prune`; the audit itself removes nothing.
+- **The prune of project-made accounts.** With the mode on, `--prune service_accounts` removes project roles of
+  the accounts that are marked `[project-owned]` and not declared here. It removes a role the account holds
+  directly, without a condition, that is in `grantable-roles.txt`. A role outside that file is reported as stray
+  and fails the prune; a conditional binding is kept and stays a finding. Roles of declared or unmarked accounts
+  are not touched by this step. In a dry run, the audit of the same run leaves out exactly the planned removals
+  and lists them; an apply and `--only sa_audit` leave nothing out. An unreadable policy (not JSON, no `bindings` list) exits, never
   "holds none". Roles given through a group, at folder or organization level, or on a resource are
   not read. The summary counts
   `N project-role finding(s)`. The account list is read as
