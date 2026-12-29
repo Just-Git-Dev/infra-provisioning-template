@@ -543,6 +543,9 @@ def _validate_handover(cfg):
         deployers = sa.get("deployed_by") or []
         if HANDOVER_DEPLOYER in sa and not deployers:
             sys.exit(f"{who}: handover_deployer needs handover and deployed_by on the same entry")
+        if isinstance(deployers, list) and len(deployers) > 1:
+            sys.exit(f"{who}: handover needs exactly one deployed_by account, got: {', '.join(deployers)}")
+        _deployed_by(sa)   # exactly [<d>-deployer] on <d>-run, checked before the mark is written
         if not deployers:
             continue
         block = sa.get(HANDOVER_DEPLOYER)
@@ -551,8 +554,6 @@ def _validate_handover(cfg):
         if set(block) - {"description", "display_name"}:
             sys.exit(f"{who}: handover_deployer may hold only description and display_name, got "
                      f"{sorted(block)}")
-        if len(deployers) > 1:
-            sys.exit(f"{who}: handover needs exactly one deployed_by account, got: {', '.join(deployers)}")
         for deployer in deployers:
             if deployer in declared:
                 sys.exit(f"{who}: handover_deployer names {deployer!r}, which is also declared in "

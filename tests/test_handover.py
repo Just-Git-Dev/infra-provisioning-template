@@ -247,5 +247,17 @@ def test_after_withdrawn_the_keys_can_be_dropped():
     assert exc is None and "would" not in out, (exc, out)
 
 
+def test_deployed_by_must_be_the_derived_deployer_before_any_write():
+    entry = {"name": "api-run", "description": "d", "handover": "project-owned",
+             "deployed_by": ["shared-admin"], "handover_deployer": {"description": "Deploys"}}
+    for only in (None, "service_accounts"):
+        for apply in (False, True):
+            config_root(cfg={"service_accounts": [entry]})
+            rec, reads = _setup({"api-run": ("x", "y"), "shared-admin": ("x", "y")}, dry=not apply)
+            out, exc, _ = call(provision.run, "k", apply=apply, only=only)
+            assert exc is not None and "deployed_by is valid only on" in str(exc.code), (only, exc, out)
+            assert reads == [] and rec.calls == [], (reads, rec.calls)
+
+
 if __name__ == "__main__":
     runner(globals())
