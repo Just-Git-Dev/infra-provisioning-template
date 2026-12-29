@@ -110,6 +110,10 @@ def run(project_key, apply=False, only=None, prune=False, retire=False):
     with open(cfg_path) as fh:
         cfg = yaml.safe_load(fh)
 
+    if cfg.get("targets") and "account_set_roles" in (cfg.get("project") or {}):
+        sys.exit("project.account_set_roles is set at the top of a config with targets:, where it is not "
+                 "read. Set it under project: of each target.")
+
     if cfg.get("targets") and "accounts" in (cfg.get("project") or {}):
         # Read nowhere: each target carries its own `project:`. Ignoring it would leave a marked
         # account to --retire, so refuse it before any target and any gcloud call.

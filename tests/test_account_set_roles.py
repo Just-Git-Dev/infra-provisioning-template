@@ -209,5 +209,15 @@ def _refusal_value(bad):
     assert reads == [] and rec.calls == []
 
 
+def test_the_key_beside_targets_is_refused():
+    config_root(cfg={"project": {"account_set_roles": [R1]}, "targets": [{"project": {"gcp_id": "p"}}]})
+    rec, reads = _setup()
+    out, exc, _ = call(provision.run, "k")
+    assert exc is not None and exc.code == ("project.account_set_roles is set at the top of a config with "
+                                            "targets:, where it is not read. Set it under project: of each "
+                                            "target."), (exc, out)
+    assert reads == [] and rec.calls == []
+
+
 if __name__ == "__main__":
     runner(globals())
