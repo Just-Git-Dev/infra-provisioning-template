@@ -551,6 +551,8 @@ def _validate_handover(cfg):
         if set(block) - {"description", "display_name"}:
             sys.exit(f"{who}: handover_deployer may hold only description and display_name, got "
                      f"{sorted(block)}")
+        if len(deployers) > 1:
+            sys.exit(f"{who}: handover needs exactly one deployed_by account, got: {', '.join(deployers)}")
         for deployer in deployers:
             if deployer in declared:
                 sys.exit(f"{who}: handover_deployer names {deployer!r}, which is also declared in "

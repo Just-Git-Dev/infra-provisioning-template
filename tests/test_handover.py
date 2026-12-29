@@ -208,6 +208,19 @@ def test_each_refusal():
              who + "handover_deployer.display_name must be a non-empty string of at most 100 bytes")
 
 
+def test_more_than_one_deployer_is_refused_before_any_write():
+    other = "payments-api-releaser"
+    want = (f"service account {RUN!r}: handover needs exactly one deployed_by account, got: {DEP}, {other}")
+    for value in ("project-owned", "withdrawn"):
+        for dry in (True, False):
+            rec, reads = _setup({RUN: ("x", "y"), DEP: ("x", "y"), other: ("x", "y")}, dry=dry)
+            out, exc, _ = _ensure(_cfg({"name": RUN, "description": "d", "handover": value,
+                                        "deployed_by": [DEP, other],
+                                        "handover_deployer": {"description": "Deploys"}}))
+            assert exc is not None and exc.code == want, (value, dry, exc, out)
+            assert reads == [] and rec.calls == [] and core.MUTATIONS == 0, (reads, rec.calls)
+
+
 def test_audit_does_not_call_a_declared_marked_account_an_orphan():
     _setup({RUN: ("x", MARK + "d")})
     config_root()

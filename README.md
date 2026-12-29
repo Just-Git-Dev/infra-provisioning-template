@@ -124,6 +124,7 @@ service_accounts:
 
 - The account's description becomes `[project-owned] ` + your text, byte for byte: no provenance suffix, never cut.
   The limit is 240 bytes. Without `display_name` the live display name is left alone.
+- With `handover` (either value), `deployed_by` may name exactly one account: one text cannot belong to two.
 - The account must exist: a hand-over never creates one. Its grants are ensured as before.
 - Not valid on a `retire: true` entry, on an account with `wif_repos` / `wif_subjects`, or with
   `project.accounts: project-owned` (apply the hand-over first, then remove the entry and set the mode).

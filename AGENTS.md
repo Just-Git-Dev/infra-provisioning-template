@@ -54,7 +54,7 @@ which pins a **full commit SHA**, not `@v1`.
 - **Hand-over** (`handover: project-owned | withdrawn` on a `service_accounts` entry) writes the
   `[project-owned] ` mark once, on an account that already exists (never creates). The text is written
   exactly: no provenance suffix, never clipped, at most 240 bytes; `handover_deployer` gives the text of
-  the `deployed_by` account. A marked account under an entry without `handover` (mode off) stops the run,
+  the `deployed_by` account, which must be exactly one (one text cannot belong to two accounts). A marked account under an entry without `handover` (mode off) stops the run,
   so the way back is `withdrawn`, apply, then drop the keys. Grants, audits and pruners read the entry as
   before. `tests/fixtures/handover-cases.json` is shared with the register workflows; do not edit it alone.
 - **A baseline KMS key names who uses it** (`used_by` on the `baseline.kms` mapping): each name gets
