@@ -166,5 +166,24 @@ def test_the_warning_says_who_removes_the_line():
     assert [a for a in rec.calls if f"--member=serviceAccount:{email(OTHER)}" in a], rec.calls
 
 
+def test_an_unknown_name_stops_the_run_before_any_write():
+    cfg = _cfg(_used(USER))
+    config_root(cfg={k: v for k, v in cfg.items() if k != "project"})
+    rec, _ = _setup(key_live=False, dry=False)
+    out, exc, _ = call(provision.run, "k", apply=True)
+    assert exc is not None and exc.code == REFUSED, (exc, out)
+    assert rec.calls == [], rec.calls
+
+
+def test_no_early_read_without_used_by():
+    _rec, reads = _setup()
+    P._TARGETS[PROJECT] = _cfg({"id": KEY})
+    try:
+        assert P.preflight(PROJECT)
+    finally:
+        P._TARGETS.clear()
+    assert [a[:2] for a in reads] == [["projects", "describe"]], reads
+
+
 if __name__ == "__main__":
     runner(globals())

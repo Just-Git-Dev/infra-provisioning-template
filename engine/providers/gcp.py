@@ -562,6 +562,22 @@ def _validate_handover(cfg):
         _check_handover_display_name(who, "handover_deployer.display_name", block)
 
 
+def _no_hand_over_account(name, project):
+    return (f"handover: service account {name} does not exist in {project}: a hand-over marks an "
+            f"existing account, it never creates one")
+
+
+def _check_hand_over_accounts(cfg, project):
+    """Every account a hand-over will write exists. Reads only, and only for entries with handover."""
+    for sa in cfg.get("service_accounts") or []:
+        if not sa.get(HANDOVER):
+            continue
+        for name in [sa["name"]] + list(sa.get("deployed_by") or []):
+            if not sa_gout(["iam", "service-accounts", "describe", sa_email(name, project),
+                            "--format=value(email)"], project):
+                sys.exit(_no_hand_over_account(name, project))
+
+
 def _hand_over(name, email, want_description, want_display_name, project, verb):
     """Write the exact hand-over text on an account that EXISTS; never creates one. A display name is
     written and compared only when one is given. Read as JSON: a blank display name shifts the columns
@@ -569,8 +585,7 @@ def _hand_over(name, email, want_description, want_display_name, project, verb):
     raw = sa_gout(["iam", "service-accounts", "describe", email,
                    "--format=json(displayName,description)"], project)
     if not raw:
-        sys.exit(f"handover: service account {name} does not exist in {project}: a hand-over marks an "
-                 f"existing account, it never creates one")
+        sys.exit(_no_hand_over_account(name, project))
     try:
         live = json.loads(raw)
     except ValueError:
@@ -690,8 +705,7 @@ def ensure_service_accounts(cfg, project):
         live = sa_gout(["iam", "service-accounts", "describe", email,
                      "--format=value(displayName,description)"], project)
         if sa.get(HANDOVER) and not live:
-            sys.exit(f"handover: service account {name} does not exist in {project}: a hand-over marks "
-                     f"an existing account, it never creates one")
+            sys.exit(_no_hand_over_account(name, project))
         if live and HANDOVER not in sa and not _project_owned(cfg):
             # The tab form shifts when the display name is blank: the description is then all of it.
             have_dn, tab, have_desc = live.partition("\t")
@@ -1247,9 +1261,8 @@ def ensure_resource_roles(cfg, project):
         _ensure_kms_used_by(cfg, project, used_by, declared)
 
 
-def _ensure_kms_used_by(cfg, project, used_by, declared):
-    """Bind KMS_USER_ROLE for every `used_by` name, and warn about a holder of this project that
-    nothing names. Every name is checked before the first bind."""
+def _check_used_by_names(cfg, project, used_by):
+    """Each name is declared (not retired) or a live marked account; the list is read only if needed."""
     ours = {sa["name"] for sa in cfg.get("service_accounts") or [] if not _retired(sa)}
     accounts = None
     for kid, names in used_by.items():
@@ -1260,6 +1273,12 @@ def _ensure_kms_used_by(cfg, project, used_by, declared):
             if not accounts.get(sa_email(name, project), "").startswith(PROJECT_OWNED_MARKER):
                 sys.exit(f"baseline: kms {kid} used_by names {name!r}, which is neither declared in "
                          f"service_accounts nor a live account marked [project-owned]")
+
+
+def _ensure_kms_used_by(cfg, project, used_by, declared):
+    """Bind KMS_USER_ROLE for every `used_by` name, and warn about a holder of this project that
+    nothing names. Every name is checked before the first bind."""
+    _check_used_by_names(cfg, project, used_by)
     spec = _RESOURCE_KINDS["kms_keys"]
     owned = {sa_email(sa["name"], project) for sa in cfg.get("service_accounts") or []}
     rr_keys = {res for _sa, kind, res, _ref, _roles in declared if kind == "kms_keys"}
@@ -3421,6 +3440,12 @@ def preflight(project):
     target = _TARGETS.get(project)
     if ok and target and _project_owned(target):
         _refuse_remade_tombstones(target, project)
+    if ok and target:
+        # before any handler writes, so that a run does not stop half way
+        _check_hand_over_accounts(target, project)
+        used_by = _kms_used_by(target)
+        if used_by:
+            _check_used_by_names(target, project, used_by)
     return ok
 
 

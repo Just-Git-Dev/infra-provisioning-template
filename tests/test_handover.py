@@ -259,5 +259,17 @@ def test_deployed_by_must_be_the_derived_deployer_before_any_write():
             assert reads == [] and rec.calls == [], (reads, rec.calls)
 
 
+def test_a_missing_hand_over_account_stops_the_run_before_any_write():
+    first = {"name": RUN, "description": "d", "handover": "project-owned", "deployed_by": [DEP],
+             "handover_deployer": {"description": "Deploys"}}
+    second = {"name": "ledger-api-run", "description": "d", "handover": "project-owned"}
+    for entries, live, missing in (([first, second], [RUN, DEP], "ledger-api-run"), ([first], [RUN], DEP)):
+        config_root(cfg={"service_accounts": entries})
+        rec, _ = _setup({n: ("x", "y") for n in live}, dry=False)
+        out, exc, _ = call(provision.run, "k", apply=True)
+        assert exc is not None and f"service account {missing} does not exist" in str(exc.code), (exc, out)
+        assert rec.calls == [], rec.calls
+
+
 if __name__ == "__main__":
     runner(globals())
