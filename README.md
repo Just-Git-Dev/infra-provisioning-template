@@ -131,7 +131,7 @@ service_accounts:
   The limit is 240 bytes. Without `display_name` the live display name is left alone.
 - With `handover` (either value), `deployed_by` may name exactly one account: one text cannot belong to two.
 - The account must exist: a hand-over never creates one. Every hand-over account and every `used_by` name is
-  checked before the first write of the run, in every mode. Its grants are ensured as before.
+  checked before the first write of that target, in every mode. Its grants are ensured as before.
 - Not valid on a `retire: true` entry, on an account with `wif_repos` / `wif_subjects`, or with
   `project.accounts: project-owned` (apply the hand-over first, then remove the entry and set the mode).
 - To take it back, set `handover: withdrawn`, apply, then drop the keys. Deleting the keys of a marked

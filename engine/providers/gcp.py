@@ -2242,6 +2242,13 @@ def _kms_used_by(cfg):
     return out
 
 
+def _carries_used_by(cfg):
+    """Whether some kms entry has `used_by`, read from the raw config without validating it."""
+    baseline = cfg.get("baseline")
+    kms = baseline.get("kms") if isinstance(baseline, dict) else None
+    return isinstance(kms, list) and any(isinstance(e, dict) and KMS_USED_BY in e for e in kms)
+
+
 def _baseline_keys(cfg):
     got = _baseline(cfg)
     return set(got[1]) if got else set()
@@ -3443,9 +3450,9 @@ def preflight(project):
     if ok and target:
         # before any handler writes, so that a run does not stop half way
         _check_hand_over_accounts(target, project)
-        used_by = _kms_used_by(target)
-        if used_by:
-            _check_used_by_names(target, project, used_by)
+        # only then: _kms_used_by validates the whole baseline block, which other modes never did
+        if _carries_used_by(target):
+            _check_used_by_names(target, project, _kms_used_by(target))
     return ok
 
 

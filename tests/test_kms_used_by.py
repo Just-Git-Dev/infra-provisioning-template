@@ -208,5 +208,13 @@ def test_a_holder_of_another_project_is_not_warned():
     assert exc is None and "::warning::" not in out, (exc, out)
 
 
+def test_a_malformed_baseline_without_used_by_adds_no_exit_to_preflight():
+    for entry in ({"id": KEY, "purpose": "x"}, "not-a-key"):
+        _setup()
+        config_root(cfg={k: v for k, v in _cfg(entry).items() if k != "project"})
+        out, exc, _ = call(provision.run, "k", only="sa_audit")
+        assert exc is None, (entry, exc, out)
+
+
 if __name__ == "__main__":
     runner(globals())
