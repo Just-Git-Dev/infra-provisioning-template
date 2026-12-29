@@ -412,6 +412,70 @@ def grantable_roles(strict=True):
     return roles
 
 
+# ── account set: a project role for EVERY service account of a project ───────
+# `project.account_set_roles` (absent = the set is neither read nor written; `[]` = this config owns
+# the set and wants no role on it). Its own allow-list sits in the config root beside grantable-roles.txt.
+ACCOUNT_SET_ROLES = "account_set_roles"
+
+_PLANNED_REMOVALS = set()   # (member or email, role) a dry-run prune planned to remove
+
+
+def _account_set_allow_path():
+    return os.path.join(core.config_root(), "bootstrap", "account-set-grantable-roles.txt")
+
+
+def account_set_grantable_roles():
+    """Roles that may be declared for an account set: the config root's
+    `bootstrap/account-set-grantable-roles.txt`, read like grantable_roles(). Missing file: fatal."""
+    path = _account_set_allow_path()
+    if not os.path.exists(path):
+        sys.exit(f"{path} not found: project.account_set_roles needs the config root's "
+                 f"account-set-grantable-roles.txt (set --config-root / $PROVISION_CONFIG_ROOT)")
+    roles = set()
+    with open(path) as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                roles.add(_qualify(line))
+    return roles
+
+
+def _account_set_member(project):
+    """Every service account of one project, as an allow-policy member."""
+    return (f"principalSet://cloudresourcemanager.googleapis.com/projects/"
+            f"{_project_number(project)}/type/ServiceAccount")
+
+
+def _account_set_roles(cfg):
+    """None when the key is absent, else the qualified roles (possibly empty)."""
+    project = cfg.get("project") or {}
+    if ACCOUNT_SET_ROLES not in project:
+        return None
+    return [_qualify(r) for r in project[ACCOUNT_SET_ROLES]]
+
+
+def _validate_account_set_roles(cfg):
+    project = cfg.get("project") or {}
+    if ACCOUNT_SET_ROLES not in project:
+        return
+    value = project[ACCOUNT_SET_ROLES]
+    if (not isinstance(value, list) or not all(isinstance(r, str) and r for r in value)
+            or len(set(value)) != len(value)):
+        sys.exit(f"project.account_set_roles must be a list of unique role names, got {value!r}")
+    for item in value:
+        if item.startswith("capability:"):
+            sys.exit(f"project.account_set_roles: {item!r} is a capability; name each role")
+    allowed = account_set_grantable_roles()
+    for role in map(_qualify, value):
+        if role not in allowed:
+            sys.exit(f"project.account_set_roles: {role} is not in bootstrap/account-set-grantable-roles.txt")
+    grantable = grantable_roles() if value else set()
+    for role in map(_qualify, value):
+        if role not in grantable:
+            sys.exit(f"project.account_set_roles: {role} is not in bootstrap/grantable-roles.txt, so the "
+                     f"provisioner could not bind it")
+
+
 # ── retirement: `retire: true` marks an SA for deletion by the --retire mode ───
 # A retired entry is a TOMBSTONE: it may carry only these keys, so no handler can bind to it.
 _RETIRE_KEYS = {"name", "retire", "description", "reason"}
@@ -538,6 +602,23 @@ def ensure_service_accounts(cfg, project):
             else:
                 bind(["projects", "add-iam-policy-binding", project, f"--member=serviceAccount:{email}",
                     f"--role={role}", "--condition=None"], project, f"  bind {role} → {name}")
+    _ensure_account_set_roles(cfg, project)
+
+
+def _ensure_account_set_roles(cfg, project):
+    roles = _account_set_roles(cfg)
+    if not roles:
+        return
+    member = _account_set_member(project)
+    held = _project_member_bindings(project, member)
+    for role in roles:
+        require_role_exists(role)
+        if None in held.get(role, ()):
+            c("ok", f"account set: {role}")
+        else:
+            bind(["projects", "add-iam-policy-binding", project, f"--member={member}",
+                  f"--role={role}", "--condition=None"], project,
+                 f"bind {role} → every service account of {project} (account set)")
 
 
 def ensure_wif(cfg, project):
@@ -2049,6 +2130,7 @@ def _remove_binding(project, email, role, who):
 
 
 def prune_service_accounts(cfg, project):
+    _PLANNED_REMOVALS.clear()
     print("prune service_accounts:")
     validate_retired(cfg)
     allow = None
@@ -2080,6 +2162,32 @@ def prune_service_accounts(cfg, project):
                 # for a human; not a mutation, but the prune fails at the end.
                 c("err", f"{name}: stray {role} (provisioner cannot remove — IP3)")
                 core.STRAY.append(f"{name}: {role}")
+    _prune_account_set_roles(cfg, project)
+
+
+def _prune_account_set_roles(cfg, project):
+    """Remove the account-set roles the key no longer lists. Only THIS project's set is touched."""
+    want = _account_set_roles(cfg)
+    if want is None:
+        return
+    member = _account_set_member(project)
+    held = _project_member_bindings(project, member)
+    allow = None
+    for role in sorted(held):
+        if held[role] - {None}:
+            c("skip", f"account set: conditional binding {role} not engine-owned, kept")
+        if None not in held[role] or role in want:
+            continue
+        allow = grantable_roles() if allow is None else allow
+        if role in allow:
+            undo(["projects", "remove-iam-policy-binding", project, f"--member={member}",
+                  f"--role={role}", "--condition=None"], project,
+                 f"unbind {role} from every service account of {project} (account set)")
+            if core.DRY:
+                _PLANNED_REMOVALS.add((member, role))
+        else:
+            c("err", f"account set: stray {role} (provisioner cannot remove — IP3)")
+            core.STRAY.append(f"account set: {role}")
 
 
 def provisioner_identity(cfg, project):
@@ -2391,7 +2499,13 @@ def _orphan_findings(cfg, project, live):
                     f"not examined here")
         else:
             c("skip", "project-made (0)")
-    role_findings = _project_made_roles(project, [n + suffix for n in sorted(made)])
+    set_roles, declared = _account_set_roles(cfg), None
+    if set_roles is not None:
+        member = _account_set_member(project) if set_roles else None
+        declared = {(member, r) for r in set_roles}
+    role_findings = []
+    if owned or declared is not None:
+        role_findings = _project_made_roles(project, [n + suffix for n in sorted(made)], declared)
     for f in role_findings:
         c("err", f)
     mark = PROJECT_OWNED_MARKER.strip()
@@ -2406,7 +2520,8 @@ def _orphan_findings(cfg, project, live):
             c("err", f"ORPHAN {name}: live but not declared, not retire: true, not in any deployed_by")
     print(f"sa_audit: listed {len(listed)} live service account(s), "
           + (f"{len(made)} project-made, {len(role_findings)} project-role finding(s), "
-             if owned else "") + f"{len(orphans)} orphan(s)")
+             if owned else f"{len(role_findings)} project-role finding(s), " if declared is not None else "")
+          + f"{len(orphans)} orphan(s)")
     return role_findings + [(f"orphan SA {n} (marked {mark}: set project.accounts: {PROJECT_OWNED} if the project "
              f"makes its own accounts; do not declare it here)" if n in marked_orphans else
              f"orphan SA {n} (declare it, or mark it retire: true)") for n in orphans]
@@ -2416,14 +2531,17 @@ def _orphan_findings(cfg, project, live):
 _SA_SET = re.compile(r"principalSet://cloudresourcemanager\.googleapis\.com/projects/[^/]+/type/ServiceAccount")
 
 
-def _project_made_roles(project, emails):
+def _project_made_roles(project, emails, declared=None):
     """Findings for every project-level role a project-made account holds, conditional bindings
     included, and a role given to the set of all service accounts of a project (principalSet ...
     /type/ServiceAccount). The register reads no project-level IAM, so this engine does. One read of
     the project policy, and only when there is a project-made account; an unreadable policy is a
     failure, never "holds none". Roles through a group, at folder or organization level or on a
-    resource are not read (a stated limit)."""
-    if not emails:
+    resource are not read (a stated limit).
+
+    `declared`: None when `project.account_set_roles` is absent; else the (set member, role) pairs
+    the config declares, which are no finding when held without a condition."""
+    if not emails and declared is None:
         return []
     raw = gout(["projects", "get-iam-policy", project, "--format=json"], project)
     try:
@@ -2443,7 +2561,8 @@ def _project_made_roles(project, emails):
         for m in b.get("members") or []:
             if m.startswith("serviceAccount:") and m.split(":", 1)[1] in emails:
                 held.add((m.split(":", 1)[1], str(b.get("role"))))
-            elif _SA_SET.fullmatch(m):
+            elif _SA_SET.fullmatch(m) and not (
+                    declared and (m, str(b.get("role"))) in declared and not b.get("condition")):
                 held.add((m, str(b.get("role"))))
     return [f"project-made SA {e} holds project role {r}, which no config grants: remove it; a "
             f"project-made account may hold no project role" for e, r in sorted(held)]
@@ -2814,6 +2933,7 @@ def validate(target):
     """Config-shape check the CLI runs BEFORE preflight, so every mode (even `--only wif`)
     refuses a malformed `retire: true` entry, and a bad `project.accounts`."""
     validate_retired(target)
+    _validate_account_set_roles(target)
     project = target.get("project") or {}
     if "accounts" not in project:
         return

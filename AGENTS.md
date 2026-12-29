@@ -38,6 +38,13 @@ which pins a **full commit SHA**, not `@v1`.
   API list and KMS key rings/keys, create/enable only, first in `HANDLERS`, `--prune` report-only. Never
   add a disable/delete/destroy path to it. A `deployed_by` deployer also gets the org role
   `deployerReader` (R13), org taken from `provisioner.scope`.
+- **Account-set roles** (`project.account_set_roles`) give a project role to EVERY service account of
+  the project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`).
+  A role must be in the config root's `bootstrap/account-set-grantable-roles.txt` AND
+  `grantable-roles.txt`; no capabilities. Key absent: the set is neither read nor written. `[]`: this
+  config owns the set and wants no role on it (the way back: set `[]`, prune, drop the key).
+  `ensure_service_accounts` binds one role per call, the prune removes an undeclared grantable one,
+  and `sa_audit` accepts only a declared, unconditional pair on THIS project's set.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a

@@ -84,6 +84,23 @@ config (no `targets:` key) auto-wraps to a single `kind: gcp` target, so GCP-onl
 skip the wrapper. Explicit `targets:` mix `gcp` + `kubernetes`, applied **gcp-first** so a
 KSA's Workload-Identity reference to a GCP SA resolves.
 
+### `project.account_set_roles` — a role for every service account of the project
+
+```yaml
+project:
+  gcp_id: your-gcp-project
+  account_set_roles: [logging.logWriter, cloudtrace.agent]
+```
+
+- Each role is bound once, on the set of all service accounts of the project, so an account made later holds it too.
+- A role is written as in a `roles:` list; capabilities are refused. It must be listed in the config root's
+  `bootstrap/account-set-grantable-roles.txt` (one role per line, `#` comments) and in `bootstrap/grantable-roles.txt`.
+- Without the key the engine never reads or writes the set. `[]` means "no role on the set": set it, run
+  `--prune`, then drop the key.
+- `--prune` removes an unconditional grantable role the key does not list, and reports one it cannot remove as stray.
+  A conditional binding is kept. `sa_audit` reports every set role that is not declared, and every role held by
+  another project's set.
+
 ### `capability:<name>` — one friendly name for a SET of roles
 
 A capability is an alias for the roles some job actually needs. `capability:observability-read`

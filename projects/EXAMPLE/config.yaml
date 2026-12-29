@@ -15,6 +15,9 @@ targets:
       gcp_number: "000000000000"          # informational; engine re-resolves at runtime
       github_org: YourOrg
       region:     asia-southeast1
+      # OPTIONAL — project roles for EVERY service account of the project. Each must be listed in
+      # bootstrap/account-set-grantable-roles.txt and bootstrap/grantable-roles.txt of this config root.
+      # account_set_roles: [logging.logWriter, cloudtrace.agent]
 
     # OPTIONAL — only for a FLEET anchor (bootstrap/fleet-anchor.sh, ADR-003 Phase 4).
     # Omit this block entirely for the default per-project anchor: the provisioner is then

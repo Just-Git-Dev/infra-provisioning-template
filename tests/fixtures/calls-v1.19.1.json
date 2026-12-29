@@ -1,0 +1,140 @@
+{
+ "baseline apply": {
+  "calls": [
+   [
+    "iam",
+    "service-accounts",
+    "create",
+    "payments-api-run",
+    "--display-name=Runtime account",
+    "--description=Runtime account | Managed by the infra-provisioning config repo \u2014 edit projects/*/config.yaml, not the console."
+   ],
+   [
+    "projects",
+    "add-iam-policy-binding",
+    "p",
+    "--member=serviceAccount:payments-api-run@p.iam.gserviceaccount.com",
+    "--role=roles/logging.logWriter",
+    "--condition=None"
+   ],
+   [
+    "iam",
+    "service-accounts",
+    "add-iam-policy-binding",
+    "payments-api-run@p.iam.gserviceaccount.com",
+    "--project",
+    "p",
+    "--role=roles/iam.serviceAccountUser",
+    "--member=serviceAccount:payments-api-deployer@p.iam.gserviceaccount.com"
+   ],
+   [
+    "projects",
+    "add-iam-policy-binding",
+    "p",
+    "--member=serviceAccount:payments-api-deployer@p.iam.gserviceaccount.com",
+    "--role=organizations/123456789012/roles/deployerReader",
+    "--condition=None"
+   ],
+   [
+    "kms",
+    "keys",
+    "add-iam-policy-binding",
+    "projects/p/locations/europe-west1/keyRings/ring/cryptoKeys/key",
+    "--member=serviceAccount:payments-api-run@p.iam.gserviceaccount.com",
+    "--role=roles/cloudkms.cryptoKeyDecrypter"
+   ]
+  ],
+  "exit": null,
+  "lines": [
+   "  + create sa payments-api-run@p.iam.gserviceaccount.com",
+   "  +   bind roles/logging.logWriter \u2192 payments-api-run",
+   "  + bind deployed_by payments-api-deployer \u2192 payments-api-run",
+   "  +   bind organizations/123456789012/roles/deployerReader \u2192 payments-api-deployer",
+   "  +   bind roles/cloudkms.cryptoKeyDecrypter on KMS key europe-west1/ring/key \u2192 payments-api-run"
+  ]
+ },
+ "baseline dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": [
+   "  ~ would create sa payments-api-run@p.iam.gserviceaccount.com",
+   "  ~ would   bind roles/logging.logWriter \u2192 payments-api-run",
+   "  ~ would bind deployed_by payments-api-deployer \u2192 payments-api-run",
+   "  ~ would   bind organizations/123456789012/roles/deployerReader \u2192 payments-api-deployer",
+   "  ~ would   bind roles/cloudkms.cryptoKeyDecrypter on KMS key europe-west1/ring/key \u2192 payments-api-run"
+  ]
+ },
+ "baseline prune apply": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "baseline prune dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "mode apply": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "mode dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "mode prune apply": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "mode prune dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "plain apply": {
+  "calls": [
+   [
+    "iam",
+    "service-accounts",
+    "create",
+    "payments-api-run",
+    "--display-name=Runtime account",
+    "--description=Runtime account | Managed by the infra-provisioning config repo \u2014 edit projects/*/config.yaml, not the console."
+   ],
+   [
+    "projects",
+    "add-iam-policy-binding",
+    "p",
+    "--member=serviceAccount:payments-api-run@p.iam.gserviceaccount.com",
+    "--role=roles/logging.logWriter",
+    "--condition=None"
+   ]
+  ],
+  "exit": null,
+  "lines": [
+   "  + create sa payments-api-run@p.iam.gserviceaccount.com",
+   "  +   bind roles/logging.logWriter \u2192 payments-api-run"
+  ]
+ },
+ "plain dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": [
+   "  ~ would create sa payments-api-run@p.iam.gserviceaccount.com",
+   "  ~ would   bind roles/logging.logWriter \u2192 payments-api-run"
+  ]
+ },
+ "plain prune apply": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ },
+ "plain prune dry-run": {
+  "calls": [],
+  "exit": null,
+  "lines": []
+ }
+}

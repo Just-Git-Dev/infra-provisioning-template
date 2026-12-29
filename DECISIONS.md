@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-45 entries. Newest first.
+46 entries. Newest first.
 
+- [2026-12-29 — A role for every service account of a project (account_set_roles)](#2026-12-29--a-role-for-every-service-account-of-a-project-account_set_roles)
 - `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
 - [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
 - [2026-12-14 — Pre-push keeps only fast publish checks; suites run in CI; local secret scan](#2026-12-14--pre-push-keeps-only-fast-publish-checks-suites-run-in-ci-local-secret-scan)
@@ -52,6 +53,16 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — A role for every service account of a project (account_set_roles)
+
+**Context.** Some project roles (the telemetry ones) are wanted on every service account of a project, including accounts the project's own automation makes, which this config does not declare.
+
+**Decision.** `project.account_set_roles` binds a role on the project's service-account set. It has its own allow-list file in the config root, and each role must also be grantable so the provisioner can take it back. It lives inside the `service_accounts` handler and pruner: no new handler name, so a consumer's fixed `--only` list stays right. A config without the key makes the same reads and writes as before.
+
+**Supersedes.** The 2026-12-16 entry's "every grant to an account set is a finding" now holds for undeclared sets only: another project's set, a conditional binding and an unlisted role stay findings.
+
+**Alternative rejected.** Listing the roles on each account: it needs a devops change for every new service.
 
 ## 2026-12-17 — A missing service account reads as missing (v1.19.1)
 
