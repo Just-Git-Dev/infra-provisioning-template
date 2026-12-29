@@ -45,12 +45,15 @@ which pins a **full commit SHA**, not `@v1`.
   config owns the set and wants no role on it (the way back: set `[]`, prune, drop the key).
   `ensure_service_accounts` binds one role per call, the prune removes an undeclared grantable one,
   and `sa_audit` accepts only a declared, unconditional pair on THIS project's set.
+- `--prune` runs only the removal steps, never the add steps. Where one grant replaces another, go in this order: apply without `--prune`, read the new grant back, then `--prune`. This holds for set roles and `used_by` above all.
 - **`job_audit` is named-only** (`NAMED_ONLY`, never in `HANDLERS`/`PRUNERS`): it runs only under
   `--only job_audit`, because the provisioner may not list Jobs and `sa_audit` runs on every apply. It
   mutates nothing. A line on a Job's access list passes only when `resource_roles.run_jobs` declares it,
   or, in the project-owned mode, when it gives an executor role to the marked `<job>-invoker` of that
   Job. **Stated limit:** in the mode the rule goes by names; a marked account named
-  `<other-job>-invoker` on its own Job passes. The project's own report covers that.
+  `<other-job>-invoker` on its own Job passes. The project's own report covers that. Also: gcloud makes one
+  list call per run and follows no continue token; and a project with the Run API off is counted as 0 Jobs
+  because none can run there, not because none can exist.
 - **Hand-over** (`handover: project-owned | withdrawn` on a `service_accounts` entry) writes the
   `[project-owned] ` mark once, on an account that already exists (never creates). The text is written
   exactly: no provenance suffix, never clipped, at most 240 bytes; `handover_deployer` gives the text of

@@ -97,6 +97,7 @@ project:
   `bootstrap/account-set-grantable-roles.txt` (one role per line, `#` comments) and in `bootstrap/grantable-roles.txt`.
 - Without the key the engine never reads or writes the set. `[]` means "no role on the set": set it, run
   `--prune`, then drop the key.
+- `--prune` runs only the removal steps, never the add steps. Where one grant replaces another, go in this order: apply without `--prune`, read the new grant back, then `--prune`. For example, to swap a set role: list both, apply, read back, then list only the new one and prune.
 - `--prune` removes an unconditional grantable role the key does not list, and reports one it cannot remove as stray.
   A conditional binding is kept. `sa_audit` reports every set role that is not declared, and every role held by
   another project's set.
@@ -108,6 +109,10 @@ Every line on every Job's access list must be declared under `resource_roles.run
 `project.accounts: project-owned`, be an executor role for that Job's own marked `<job>-invoker` account.
 Any other line fails the run. It prints how many Jobs it examined; with the Cloud Run Admin API off it
 examines 0 and passes. A list that any region did not answer fails the run.
+
+Two limits. gcloud makes one list call per run and follows no continue token, so Jobs beyond the first answer
+are not examined. A project with the Run API off is counted as 0 Jobs because none can run there, not because
+none can exist.
 
 ### `handover` — give an existing account to the project's own automation
 
@@ -143,6 +148,9 @@ baseline:
 
 Each named account gets `roles/cloudkms.cryptoKeyEncrypterDecrypter` on that key. A name must be declared in
 `service_accounts` (not retired) or be a live account marked `[project-owned]`. It only adds. A holder of that role that no `used_by` or `resource_roles.kms_keys` line names is warned about. `--prune resource_roles` removes its line only when the account is declared in `service_accounts` and the key is also named under some `resource_roles.kms_keys`; otherwise a person removes it. The check covers every baseline key, but only while some key carries `used_by`: after the last `used_by` in the config is removed, nothing is read or warned.
+
+`--prune` runs only the removal steps, never the add steps. Where one grant replaces another, go in this order: apply without `--prune`, read the new grant back, then `--prune`. So to move a key from a `resource_roles` line to `used_by`, apply with `used_by` first and read the
+key's policy back before any prune.
 
 ### `capability:<name>` — one friendly name for a SET of roles
 
@@ -454,17 +462,18 @@ Without the key nothing changes.
   all service accounts of a project (`principalSet://cloudresourcemanager.googleapis.com/projects/<number>/type/ServiceAccount`)
   is a line with that member in place of the email. It warns in a dry-run and an apply and fails
   `--prune`; the audit itself removes nothing.
-- **The prune of project-made accounts.** With the mode on, `--prune service_accounts` removes project roles of
-  the accounts that are marked `[project-owned]` and not declared here. It removes a role the account holds
-  directly, without a condition, that is in `grantable-roles.txt`. A role outside that file is reported as stray
-  and fails the prune; a conditional binding is kept and stays a finding. Roles of declared or unmarked accounts
-  are not touched by this step. In a dry run, the audit of the same run leaves out exactly the planned removals
-  and lists them; an apply and `--only sa_audit` leave nothing out. An unreadable policy (not JSON, no `bindings` list) exits, never
+  An unreadable policy (not JSON, no `bindings` list) exits, never
   "holds none". Roles given through a group, at folder or organization level, or on a resource are
   not read. The summary counts
   `N project-role finding(s)`. The account list is read as
   `--format=json(email,description)`; `''` or `[]` is an empty list, and anything that is not a
   JSON list of objects with an `email` exits `the live service-account list for <project> is not JSON`.
+- **The prune of project-made accounts.** With the mode on, `--prune service_accounts` removes project roles of
+  the accounts that are marked `[project-owned]` and not declared here. It removes a role the account holds
+  directly, without a condition, that is in `grantable-roles.txt`. A role outside that file is reported as stray
+  and fails the prune; a conditional binding is kept and stays a finding. Roles of declared or unmarked accounts
+  are not touched by this step. In a dry run, the audit of the same run leaves out exactly the planned removals
+  and lists them; an apply and `--only sa_audit` leave nothing out.
 - **The secret audit says it was skipped.** Its expected policy comes from `deployed_by`, so with the
   mode on it makes no gcloud call and prints `skipped, project-owned` and
   `secret_audit: examined 0 secret(s), skipped, project-owned`, with no warning, in every mode.
