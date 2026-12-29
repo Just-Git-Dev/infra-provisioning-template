@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-46 entries. Newest first.
+47 entries. Newest first.
 
+- [2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named](#2026-12-29--a-read-only-audit-of-cloud-run-job-access-lists-that-runs-only-when-named)
 - [2026-12-29 — A role for every service account of a project (account_set_roles)](#2026-12-29--a-role-for-every-service-account-of-a-project-account_set_roles)
 - `2026-12-17` — [A missing service account reads as missing (v1.19.1)](#2026-12-17--a-missing-service-account-reads-as-missing-v1191)
 - [2026-12-16 — Project-owned accounts: the opt-in, audits that state what they skip, principals planned from empty, a repository-only writer (spec for v1.19.0)](#2026-12-16--project-owned-accounts-the-opt-in-audits-that-state-what-they-skip-principals-planned-from-empty-a-repository-only-writer-spec-for-v1190)
@@ -53,6 +54,14 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-29 — A read-only audit of Cloud Run job access lists that runs only when named
+
+**Context.** A Job's access list says who may start it, and nothing read it. The provisioner may read and write one Job's list but may not list Jobs, and `sa_audit` runs on every Provision run, applies included.
+
+**Decision.** `--only job_audit` is a third registry, `NAMED_ONLY`: never part of a run of everything, so it runs under an identity that can list Jobs. An API that is off is recognised from the enabled-API list, with an empty list as a failed read, not from gcloud's error text. A list that a region did not answer fails the run (gcloud only warns and exits 0).
+
+**Alternative rejected.** Adding it to `sa_audit`: every apply would fail on the missing list permission.
 
 ## 2026-12-29 — A role for every service account of a project (account_set_roles)
 

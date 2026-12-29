@@ -5,3 +5,5 @@
 - `role_describe_denied.err` — `gcloud iam roles describe repoAdmin --project=no-such-proj-zz9 '--format=value(name,stage,deleted)'` (stderr, rc 1, PERMISSION_DENIED)
 
 Not recorded: a DELETED role (none exists to record); the engine's handling of one is unverified.
+
+`jobs_list.json` is the recorded shape of `gcloud run jobs list --format=json(metadata.name,metadata.labels)` with the names replaced.

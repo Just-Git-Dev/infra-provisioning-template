@@ -47,6 +47,8 @@ PROVIDERS = {"gcp": gcp, "kubernetes": kubernetes}
 # Union of subsystem names across providers — for --only validation + help text.
 ALL_HANDLERS = [n for p in PROVIDERS.values() for n in p.HANDLERS]
 ALL_PRUNERS = [n for p in PROVIDERS.values() for n in p.PRUNERS]
+# Subsystems that run ONLY when --only names them, in either mode (never part of a run of everything).
+ALL_NAMED_ONLY = [n for p in PROVIDERS.values() for n in getattr(p, "NAMED_ONLY", {})]
 
 
 def targets_of(cfg):
@@ -128,11 +130,13 @@ def run(project_key, apply=False, only=None, prune=False, retire=False):
         if not provider.preflight(ctx):
             sys.exit(f"cannot access {target['kind']} target ({ctx}) — check auth/permissions")
         # --only names one subsystem; run it only on targets whose provider has it.
+        named = getattr(provider, "NAMED_ONLY", {}) if only else {}
         for name in ([only] if only else list(registry)):
-            if name not in registry:
+            table = named if name in named else registry
+            if name not in table:
                 continue
             print()
-            registry[name](target, ctx)
+            table[name](target, ctx)
 
     # The trailer is DERIVED from what was actually reported, never asserted independently:
     # a fixed string here can contradict the plan above it, and a reader who trusts the
@@ -165,8 +169,8 @@ def main():
     mode.add_argument("--prune", action="store_true",
                     help="subtractive: REMOVE bindings/objects config no longer declares "
                          "(gcp: role bindings; kubernetes: managed netpol/rbac/ksa — never a namespace)")
-    ap.add_argument("--only", help="single subsystem/pruner (add: %s; prune: %s)"
-                    % (", ".join(ALL_HANDLERS), ", ".join(ALL_PRUNERS)))
+    ap.add_argument("--only", help="single subsystem/pruner (add: %s; prune: %s; named only: %s)"
+                    % (", ".join(ALL_HANDLERS), ", ".join(ALL_PRUNERS), ", ".join(ALL_NAMED_ONLY)))
     ap.add_argument("--config-root", help="root holding projects/<key>/config.yaml "
                     "(default: $PROVISION_CONFIG_ROOT or cwd)")
     args = ap.parse_args()
@@ -174,7 +178,7 @@ def main():
         os.environ["PROVISION_CONFIG_ROOT"] = args.config_root
     if args.retire and args.only:
         ap.error("--only is invalid in retire mode (it runs exactly the retire pass)")
-    valid = set(ALL_PRUNERS if args.prune else ALL_HANDLERS)
+    valid = set(ALL_PRUNERS if args.prune else ALL_HANDLERS) | set(ALL_NAMED_ONLY)
     if args.only and args.only not in valid:
         ap.error(f"--only {args.only!r} invalid for {'prune' if args.prune else 'add'} mode; "
                  f"choose from {sorted(valid)}")

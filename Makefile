@@ -88,6 +88,7 @@ tests: venv
 	$(PY) tests/test_image_consumers.py
 	$(PY) tests/test_no_new_keys_no_change.py
 	$(PY) tests/test_account_set_roles.py
+	$(PY) tests/test_job_audit.py
 	$(PY) tests/test_anchor.py
 	$(PY) tests/test_ci_make_targets.py
 	$(PY) tests/test_pre_push_hook.py

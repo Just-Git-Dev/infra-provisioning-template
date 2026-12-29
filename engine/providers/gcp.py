@@ -1784,7 +1784,8 @@ def _resource_bindings(kind, ref, project):
     return out
 
 
-_LIST_PARTIAL_MARKER = "Failed to list repositories"
+# gcloud turns a location that does not answer into a stderr WARNING, a short result and exit 0.
+_LIST_PARTIAL_MARKERS = ("Failed to list repositories", "Cloud Run regions did not respond")
 
 
 def gout_strict(args):
@@ -1792,10 +1793,11 @@ def gout_strict(args):
     `artifacts repositories list` turns a location's HTTP 5xx into a stderr WARNING
     ("Failed to list repositories for project …") plus an empty result, exit 0
     (googlecloudsdk command_lib/artifacts/util.py ListLocationRepos) — a short list that would
-    otherwise read as "nothing to remove"."""
+    otherwise read as "nothing to remove". `run jobs list` does the same for a region
+    ("The following Cloud Run regions did not respond", api_lib/run/global_methods.py)."""
     def run():
         r = gcloud(args, check=True)
-        if _LIST_PARTIAL_MARKER in (r.stderr or ""):
+        if any(m in (r.stderr or "") for m in _LIST_PARTIAL_MARKERS):
             sys.exit(f"read incomplete (gcloud skipped a location): {' '.join(args)}\n"
                      f"{r.stderr.strip()}")
         return r.stdout
@@ -2862,6 +2864,90 @@ PRUNERS = {
 # fails or fixes. Under --prune the registry above runs instead and its variant FAILS on findings.
 HANDLERS["sa_audit"] = report_service_accounts
 HANDLERS["secret_audit"] = report_secret_policies
+
+
+# ── job_audit: the access lists of Cloud Run jobs (read-only, run only when NAMED) ──
+_STARTER_ROLES = ("roles/run.jobsExecutor", "roles/run.jobsExecutorWithOverrides")
+
+
+def _job_list(project):
+    """[(region, name)] of every Cloud Run job, sorted. An unreadable list exits, never "none"."""
+    raw = gout_strict(["run", "jobs", "list", "--project", project, "--format=json(metadata.name,metadata.labels)"])
+    try:
+        jobs = [(j["metadata"]["labels"]["cloud.googleapis.com/location"], j["metadata"]["name"])
+                for j in _json_list(json.loads(raw))]
+        if not all(isinstance(v, str) for job in jobs for v in job):
+            raise ValueError("not a string")
+    except (ValueError, KeyError, TypeError):
+        sys.exit(f"job_audit: the Job list of {project} is not a readable JSON list")
+    return sorted(jobs)
+
+
+def _json_list(value):
+    if not isinstance(value, list):
+        raise ValueError("not a list")
+    return value
+
+
+def _job_lines(region, name, project):
+    """[(role, member, conditional)] of one job. Read as JSON: the csv form of resource_policy cannot
+    show a condition and reads a vanished job as an empty list."""
+    raw = gout_strict(["run", "jobs", "get-iam-policy", name, "--region", region, "--project", project,
+                       "--format=json"])
+    try:
+        policy = json.loads(raw)
+        if not isinstance(policy, dict):
+            raise ValueError("not an object")
+        return sorted({(str(b["role"]), str(m), bool(b.get("condition")))
+                       for b in _json_list(policy.get("bindings", []))
+                       for m in _json_list(b["members"])})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        sys.exit(f"job_audit: the access list of Cloud Run job {region}/{name} is not readable")
+
+
+def audit_run_jobs(cfg, project):
+    """Every access line on every Cloud Run job must be declared under `resource_roles.run_jobs`, or
+    (in the project-owned mode) be the job's own marked starter account. Mutates nothing."""
+    print("audit job_audit:")
+    enabled = gout(["services", "list", "--enabled", "--format=value(config.name)"], project).split()
+    if not enabled:
+        sys.exit(f"job_audit: the enabled-API list of {project} came back empty: the read is not "
+                 f"trustworthy, so the audit proves nothing")
+    if "run.googleapis.com" not in enabled:
+        c("skip", f"the Cloud Run Admin API (run.googleapis.com) is off in {project}: a project "
+                  f"without it can hold no Job")
+        print(f"job_audit: examined 0 Job(s) in {project}: the Cloud Run Admin API is off")
+        return
+    declared = {(name, role, f"serviceAccount:{sa_email(sa_name, project)}")
+                for sa_name, kind, name, _ref, roles in _declared_resource_roles(cfg, project)
+                if kind == "run_jobs" for role in roles}
+    jobs, accounts, findings = _job_list(project), None, []
+    for region, name in jobs:
+        lines, bad = _job_lines(region, name, project), 0
+        starter = sa_email(f"{name}-invoker", project)
+        for role, member, conditional in lines:
+            if not conditional and (f"{region}/{name}", role, member) in declared:
+                continue
+            if (not conditional and _project_owned(cfg) and role in _STARTER_ROLES
+                    and member == f"serviceAccount:{starter}"):
+                accounts = dict(_account_list(project)) if accounts is None else accounts
+                if accounts.get(starter, "").startswith(PROJECT_OWNED_MARKER):
+                    continue
+            finding = (f"UNDECLARED on Cloud Run job {region}/{name}: {member} holds {role}"
+                       + (" under an IAM condition" if conditional else ""))
+            c("err", finding)
+            print(f"::warning::job_audit {finding}")
+            findings.append(finding)
+            bad += 1
+        if not bad:
+            c("ok", f"Cloud Run job {region}/{name}: {len(lines)} line(s), all declared")
+    print(f"job_audit: examined {len(jobs)} Job(s) in {project}, {len(findings)} finding(s)")
+    if findings:
+        sys.exit("job audit FAILED, undeclared lines: " + "; ".join(findings))
+
+
+# Run only when `--only` names them, with or without --prune (provision.run). Read-only.
+NAMED_ONLY = {"job_audit": audit_run_jobs}
 
 
 # ── retire (the ONLY deleting mode) ──────────────────────────────────────────

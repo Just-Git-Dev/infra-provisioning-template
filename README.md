@@ -101,6 +101,14 @@ project:
   A conditional binding is kept. `sa_audit` reports every set role that is not declared, and every role held by
   another project's set.
 
+### `--only job_audit` — a read-only audit of Cloud Run job access lists
+
+It runs only when named (`--only job_audit`, with or without `--prune` or `--apply`) and changes nothing.
+Every line on every Job's access list must be declared under `resource_roles.run_jobs`, or, with
+`project.accounts: project-owned`, be an executor role for that Job's own marked `<job>-invoker` account.
+Any other line fails the run. It prints how many Jobs it examined; with the Cloud Run Admin API off it
+examines 0 and passes. A list that any region did not answer fails the run.
+
 ### `capability:<name>` — one friendly name for a SET of roles
 
 A capability is an alias for the roles some job actually needs. `capability:observability-read`

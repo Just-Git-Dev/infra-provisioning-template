@@ -45,6 +45,12 @@ which pins a **full commit SHA**, not `@v1`.
   config owns the set and wants no role on it (the way back: set `[]`, prune, drop the key).
   `ensure_service_accounts` binds one role per call, the prune removes an undeclared grantable one,
   and `sa_audit` accepts only a declared, unconditional pair on THIS project's set.
+- **`job_audit` is named-only** (`NAMED_ONLY`, never in `HANDLERS`/`PRUNERS`): it runs only under
+  `--only job_audit`, because the provisioner may not list Jobs and `sa_audit` runs on every apply. It
+  mutates nothing. A line on a Job's access list passes only when `resource_roles.run_jobs` declares it,
+  or, in the project-owned mode, when it gives an executor role to the marked `<job>-invoker` of that
+  Job. **Stated limit:** in the mode the rule goes by names; a marked account named
+  `<other-job>-invoker` on its own Job passes. The project's own report covers that.
 - **`resource_roles` kinds with a location in the key.** `artifact_repositories` is
   `<location>/<repo>`; `run_services` is `<region>/<service>` (exactly one `/`; gcloud args
   `run services <verb> <service> --region <region> --project <p>`, because `describe` refuses a
