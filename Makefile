@@ -1,11 +1,12 @@
 # Fast publish checks: the pre-push hook AND ci.yml run them; the test suites run in CI only (owner
 # rule 2026-12-14). ci.yml calls the same targets, so the two cannot drift (tests/test_ci_make_targets.py
-# fails if they do). Tool pins below must equal the SC_VERSION / AL_VERSION in ci.yml.
+# fails if they do). Tool pins below must equal the SC_VERSION / AL_VERSION / ZZ_VERSION in ci.yml.
 SHELL := bash
 .SHELLFLAGS := -eo pipefail -c
 
 SHELLCHECK_VERSION := 0.11.0
 ACTIONLINT_VERSION := 1.7.12
+ZIZMOR_VERSION := 1.31.1
 
 # A fetched gitleaks (see tools-gitleaks) goes first on PATH for every target.
 export PATH := $(CURDIR)/.tools/bin:$(PATH)
@@ -16,12 +17,12 @@ NAMES_RANGE ?= origin/main..HEAD
 
 # Fast publish checks: the hook AND ci.yml run them (owner rule 2026-12-14); order here is the
 # hook's run order. Add a check by adding a target, listing it here and calling it in ci.yml.
-PREPUSH_CHECKS := tools actionlint canary shellcheck composite pinned
+PREPUSH_CHECKS := tools actionlint canary shellcheck composite zizmor
 # Laptop-only, run by the hook after PREPUSH_CHECKS. secrets scans only the pushed commits.
 LOCAL_CHECKS := names secrets
 # ci.yml runs these; the laptop runs one on demand (make <target>), never as a set (owner rule
 # 2026-12-14: a public repo runs its test suites in GitHub CI). venv is reached from the hook only
-# as a prerequisite of composite and pinned.
+# as a prerequisite of composite.
 CI_ONLY_CHECKS := venv tests
 # Everything ci.yml must call. Derived; no aggregate target runs it.
 CHECKS := $(PREPUSH_CHECKS) $(CI_ONLY_CHECKS)
@@ -131,9 +132,13 @@ composite: tools venv
 	rc=0; shellcheck --shell=bash .ci-action-steps.sh || rc=$$?; rm -f .ci-action-steps.sh; exit $$rc
 
 # A moved tag on an action in our workflows or action.yml is a supply-chain event for every consumer.
-# Python, not `grep -P`: BSD grep has no -P, so locally the grep errored and the step still passed.
-pinned: venv
-	$(PY) scripts/check_pinned_actions.py .github/workflows action.yml
+# zizmor security audit, default persona, policy in zizmor.yml (unpinned refs among it). --offline:
+# the online audits need a token, and a PR from a fork must not be handed one. Checks its own version,
+# not via `tools`: the CI job that runs it installs only zizmor.
+zizmor:
+	@got=$$(zizmor --version 2>/dev/null | awk '{print $$2}'); \
+	[ "$$got" = "$(ZIZMOR_VERSION)" ] || { echo "zizmor: '$$got' != pinned $(ZIZMOR_VERSION); install: brew install zizmor (or the v$(ZIZMOR_VERSION) release from github.com/zizmorcore/zizmor)"; exit 1; }
+	zizmor --offline --no-progress --config zizmor.yml .github/workflows action.yml
 
 # This repo is public: no consumer project, person or org id (DECISIONS 2026-11-23). Laptop-only
 # (LOCAL_CHECKS): the list is NOT in the repo, it is $$NAME_DENYLIST_FILE or

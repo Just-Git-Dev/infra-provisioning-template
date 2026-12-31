@@ -696,7 +696,7 @@ python3 tests/test_engine.py && python3 tests/test_kubernetes.py   # seams stubb
 ## Local gate
 
 The pre-push hook runs `make prepush`: the fast publish checks (`PREPUSH_CHECKS`: `tools`,
-`actionlint`, `canary`, `shellcheck`, `composite`, `pinned`), then the laptop-only `LOCAL_CHECKS`
+`actionlint`, `canary`, `shellcheck`, `composite`, `zizmor`), then the laptop-only `LOCAL_CHECKS`
 (`names`, and `secrets`, a pinned gitleaks scan of only the commits being pushed).
 Why: this repo is public, so a pushed branch is public at once; the hook keeps only the checks that
 guard publishing, and the suites run in GitHub CI, not on the laptop (owner rule 2026-12-14). CI runs
@@ -706,8 +706,8 @@ drift (`tests/test_ci_make_targets.py` fails if they do). To reproduce one CI jo
 
 - `make hooks` once per clone: installs the committed pre-push hook (`core.hooksPath=.githooks`).
 - `make prepush` is what the hook runs. It stops at the first failing check, names the target, and
-  prints how many checks ran (`prepush: OK, N of N checks ran and passed`). `composite` and `pinned`
-  need `.venv`, so a fresh clone's first run builds it once.
+  prints how many checks ran (`prepush: OK, N of N checks ran and passed`). `composite`
+  needs `.venv`, so a fresh clone's first run builds it once.
 - `make secrets` (laptop only) scans only the commits being pushed with a pinned gitleaks
   (`make tools-gitleaks` installs it, checksum-verified, into the gitignored `.tools/bin`). A real
   finding blocks the push; the secret is removed from the commits and rotated, never waived. A false
@@ -717,7 +717,7 @@ drift (`tests/test_ci_make_targets.py` fails if they do). To reproduce one CI jo
   `requirements-ci.txt`, the same file CI installs), `tests` (engine, kubernetes, bootstrap anchors,
   and the gate's own tests), plus the `PREPUSH_CHECKS` above: `tools` (local shellcheck/actionlint
   must equal CI's pinned versions, else it prints the install hint), `actionlint`, `canary`,
-  `shellcheck`, `composite` (the composite action's `run:` bodies) and `pinned`.
+  `shellcheck`, `composite` (the composite action's `run:` bodies) and `zizmor` (security audit, unpinned refs among it).
 - **Every `pip install` is hash-locked** (`pip install --require-hashes --only-binary :all: -r <hashed file>`),
   because this action runs under a provisioner identity with IAM-admin rights and a swapped PyPI artefact
   would run beside it. `tests/test_hash_locked_installs.py` fails CI on an unhashed install in

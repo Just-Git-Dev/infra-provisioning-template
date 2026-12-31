@@ -1,0 +1,7 @@
+# zizmor (workflow security audit) policy. Run by `make zizmor` over .github/workflows and action.yml.
+# Default persona, offline (no token). Every third-party action is pinned to a full commit SHA.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
