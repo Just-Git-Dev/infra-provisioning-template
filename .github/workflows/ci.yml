@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       # Every check is a make target (Makefile), the same ones the pre-push hook's `make prepush`
@@ -47,6 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
       # Lint rules change only with a commit: actionlint and shellcheck are pinned below (and in the
       # Makefile, which `make tools` checks locally; a test asserts the two agree). shellcheck: The runner image's shellcheck moves with every image update, so a
@@ -106,11 +108,23 @@ jobs:
 
   # This repo is on the supply chain of every consumer that pins the action: a moved
   # tag in OUR workflows is one more way to change what runs against their cloud. Same
-  # gate the consumer repos run.
+  # gate the consumer repos run. The job name is a required check in branch protection.
   pinned:
     name: third-party actions are SHA-pinned
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Reject mutable action refs
-        run: make pinned
+        with: { persist-credentials: false }
+      - name: install pinned zizmor
+        env:
+          ZZ_VERSION: 1.31.1
+          ZZ_SHA256: d185f726bdaf92df78273217dfdd24ebcd6b0ef48cf3ce776ff5762b6e138c99
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/zz.tar.gz" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZZ_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ZZ_SHA256}  $RUNNER_TEMP/zz.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zizmor-${ZZ_VERSION}"
+          tar -xzf "$RUNNER_TEMP/zz.tar.gz" -C "$RUNNER_TEMP/zizmor-${ZZ_VERSION}" zizmor
+          echo "$RUNNER_TEMP/zizmor-${ZZ_VERSION}" >> "$GITHUB_PATH"
+      - name: zizmor
+        run: make zizmor

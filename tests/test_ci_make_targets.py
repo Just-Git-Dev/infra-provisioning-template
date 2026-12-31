@@ -91,8 +91,8 @@ def recipe(text, target):
     return m.group(1), m.group(2)
 
 
-# Targets that call shellcheck/actionlint from PATH: in CI the pinned installers must already have run.
-NEEDS_PINNED_TOOLS = {"tools", "actionlint", "canary", "shellcheck", "composite"}
+# Targets that call shellcheck/actionlint/zizmor from PATH: in CI the pinned installers must already have run.
+NEEDS_PINNED_TOOLS = {"tools", "actionlint", "canary", "shellcheck", "composite", "zizmor"}
 
 
 def installer_after_tool_step(jobs):
@@ -114,19 +114,26 @@ def installer_after_tool_step(jobs):
     return bad
 
 
-def test_pinned_check_fails_on_a_path_that_does_not_exist():
-    """A mistyped root used to be skipped silently while the other roots still passed."""
-    import subprocess
-    import tempfile
-    script = os.path.join(ROOT, "scripts", "check_pinned_actions.py")
-    with tempfile.TemporaryDirectory() as d:
-        with open(os.path.join(d, "a.yml"), "w", encoding="utf-8") as fh:
-            fh.write("jobs:\n  a:\n    steps:\n      - uses: actions/checkout@" + "a" * 40 + "\n")
-        ok = subprocess.run([sys.executable, script, d], capture_output=True, text=True)
-        assert ok.returncode == 0, ok.stdout
-        r = subprocess.run([sys.executable, script, d, os.path.join(d, "no-such.yml")],
-                           capture_output=True, text=True)
-        assert r.returncode == 1 and "no-such.yml" in r.stdout, r.stdout
+def test_zizmor_rejects_unpinned_actions_in_the_hook_and_in_the_required_ci_job():
+    """zizmor is what rejects a mutable action ref: in our workflows AND in action.yml."""
+    text = makefile_text()
+    assert "zizmor" in prepush_checks(), "zizmor is not in PREPUSH_CHECKS"
+    _, body = recipe(text, "zizmor")
+    assert "--config zizmor.yml .github/workflows action.yml" in body, \
+        "the zizmor recipe must audit .github/workflows and action.yml with zizmor.yml"
+    with open(os.path.join(ROOT, "zizmor.yml"), encoding="utf-8") as fh:
+        policies = yaml.safe_load(fh)["rules"]["unpinned-uses"]["config"]["policies"]
+    assert policies == {"*": "hash-pin"}, f"every action must be pinned to a SHA, got {policies}"
+    with open(CI_YML, encoding="utf-8") as fh:
+        raw = fh.read()
+    zz = make_var(text, "ZIZMOR_VERSION")
+    assert re.search(rf"ZZ_VERSION:\s*{re.escape(zz)}\b", raw), \
+        f"ci.yml ZZ_VERSION differs from Makefile ZIZMOR_VERSION={zz}"
+    # branch protection requires this job NAME; renaming it would block every merge
+    job = [j for j in yaml.safe_load(raw)["jobs"].values()
+           if j.get("name") == "third-party actions are SHA-pinned"]
+    assert job and any(s.get("run", "").strip() == "make zizmor" for s in job[0]["steps"]), \
+        "the required job `third-party actions are SHA-pinned` does not run `make zizmor`"
 
 
 def test_pinned_installers_run_before_the_make_steps_that_need_them():
@@ -308,32 +315,7 @@ def test_checker_catches_a_retyped_step():
     assert re.fullmatch(r"make ([\w-]+)", "python3 -m pytest tests/ -q") is None
 
 
-def test_pinned_check_flags_a_mutable_ref_and_a_sha_passes():
-    """The check ran as `grep -P`, which BSD grep lacks: it errored and the step still passed."""
-    import subprocess
-    import tempfile
-    script = os.path.join(ROOT, "scripts", "check_pinned_actions.py")
-    with tempfile.TemporaryDirectory() as d:
-        wf = os.path.join(d, "a.yml")
-
-        def run(line):
-            with open(wf, "w", encoding="utf-8") as fh:
-                fh.write(f"jobs:\n  a:\n    steps:\n      {line}\n")
-            return subprocess.run([sys.executable, script, d], capture_output=True, text=True)
-
-        assert run("- uses: actions/checkout@v4").returncode == 1
-        assert run("- uses: actions/checkout@" + "a" * 40 + " # v5").returncode == 0
-        assert run("- uses: ./local-action").returncode == 1   # examined nothing third-party
-        # a single file argument (action.yml) is scanned too, not only directories
-        r = subprocess.run([sys.executable, script, wf], capture_output=True, text=True)
-        assert r.returncode == 1   # wf still holds the ./local-action line: nothing examined
-        with open(wf, "w", encoding="utf-8") as fh:
-            fh.write("runs:\n  steps:\n    - uses: actions/checkout@v4\n")
-        assert subprocess.run([sys.executable, script, wf], capture_output=True, text=True).returncode == 1
-
-
 if __name__ == "__main__":
-    test_pinned_check_flags_a_mutable_ref_and_a_sha_passes()
     test_every_check_step_is_a_make_target_listed_in_checks()
     test_checks_runs_nothing_ci_does_not()
     test_the_three_lists_are_disjoint_and_checks_is_their_union()
@@ -345,7 +327,7 @@ if __name__ == "__main__":
     test_vendored_scanner_tests_run_in_the_tests_target_not_on_the_hook()
     test_pinned_tool_versions_match_the_makefile()
     test_checker_catches_a_retyped_step()
-    test_pinned_check_fails_on_a_path_that_does_not_exist()
+    test_zizmor_rejects_unpinned_actions_in_the_hook_and_in_the_required_ci_job()
     test_pinned_installers_run_before_the_make_steps_that_need_them()
     print("ci make targets: OK")
     sys.exit(0)

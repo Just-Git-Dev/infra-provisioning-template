@@ -19,7 +19,7 @@ which pins a **full commit SHA**, not `@v1`.
   service account, with IAM-admin rights over their projects. Third-party actions are
   SHA-pinned (CI job `third-party actions are SHA-pinned` enforces it across
   `.github/workflows` *and* `action.yml`), and a `run:` body must not `curl | bash`
-  anything — the pin gate greps `uses:` lines and cannot see what a step downloads.
+  anything — the pin gate (`make zizmor`) audits `uses:` refs and cannot see what a step downloads.
 - **Caller-controlled values reach the shell via `env:`, never `${{ }}` interpolation**
   into a `run:` body. Interpolation splices the raw string into the program text before
   bash sees it. `github.*` context set by the runner is fine to interpolate.

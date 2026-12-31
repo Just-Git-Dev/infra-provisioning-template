@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-51 entries. Newest first.
+52 entries. Newest first.
 
+- `2026-12-31` — [zizmor replaces our own action-pin check](#2026-12-31--zizmor-replaces-our-own-action-pin-check)
 - [2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over](#2026-12-29--review-fixes-check-names-before-the-first-write-and-check-the-derived-deployer-before-a-hand-over)
 - [2026-12-29 — A baseline KMS key names the accounts that use it (used_by)](#2026-12-29--a-baseline-kms-key-names-the-accounts-that-use-it-used_by)
 - [2026-12-29 — Prune removes project roles of project-made accounts; a dry run's audit leaves out what the same run removes](#2026-12-29--prune-removes-project-roles-of-project-made-accounts-a-dry-runs-audit-leaves-out-what-the-same-run-removes)
@@ -58,6 +59,16 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-31 — zizmor replaces our own action-pin check
+
+What: removed `scripts/check_pinned_actions.py`, `make pinned` and its two tests. zizmor (`make zizmor`, policy `zizmor.yml`, version 1.31.1, checksummed in ci.yml) now rejects unpinned actions in `.github/workflows` and `action.yml`. The required CI job keeps the name `third-party actions are SHA-pinned`, so branch protection is unchanged.
+
+Why: an established tool does the same check and more; less code of our own to maintain.
+
+Evidence: a planted `uses: actions/checkout@v4` in a scratch copy of ci.yml and of action.yml each made `make zizmor` fail (unpinned-uses); without it, green. The first run also found four checkouts keeping credentials and one `${{ inputs.project }}` expanded into a run block in provision.yml; both are fixed.
+
+To bring it back: the commit before this removal, a2b3dfb.
 
 ## 2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over
 

@@ -47,11 +47,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
       - name: Derive WIF provider + SA from config
         id: wif
+        env:
+          PROJECT: ${{ inputs.project }}
         run: |
-          CFG="projects/${{ inputs.project }}/config.yaml"
+          CFG="projects/${PROJECT}/config.yaml"
           test -f "$CFG" || { echo "::error::missing $CFG"; exit 1; }
           # Adjust pool/provider/SA names to your anchor (bootstrap/anchor.sh or fleet-anchor.sh).
           python3 - "$CFG" <<'PY' >> "$GITHUB_OUTPUT"
