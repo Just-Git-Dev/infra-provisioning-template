@@ -683,6 +683,12 @@ plan time. `grantable-roles.txt` is unchanged, so the provisioner gains no power
 - `providers/kubernetes.py` — the `kubectl` seam + tenancy/identity + exposure handlers/pruners.
 - `provision.py` — the CLI: load config → dispatch to provider target(s).
 
+A provider module is imported only when the config has a target of its kind, so a config with no
+Kubernetes target never loads `providers/kubernetes.py`, and a fault in that file cannot stop its run.
+`--only` is therefore checked after the config is read, against the providers that config loaded:
+`--only ksa` on a config with no Kubernetes target is refused, with the names that are valid for it.
+An unknown target `kind` is refused before any target runs.
+
 ```bash
 python3 engine/provision.py <key>                 # dry-run all subsystems (uses ./projects)
 python3 engine/provision.py <key> --apply         # apply

@@ -28,6 +28,7 @@ Auth: in CI the workflow authenticates via WIF as the provisioner SA before this
 locally it uses your active gcloud account.
 """
 import argparse
+import importlib
 import os
 import sys
 
@@ -37,18 +38,35 @@ except ImportError:
     sys.exit("PyYAML required: pip install pyyaml")
 
 import core
-from providers import gcp
-from providers import kubernetes
 
-# kind → provider module (ADR-003 §5). Order is topological: gcp before kubernetes, so a
-# KSA's Workload-Identity reference to a GCP SA resolves.
-PROVIDERS = {"gcp": gcp, "kubernetes": kubernetes}
+# kind → provider module name (ADR-003 §5). Order is topological: gcp before kubernetes, so a
+# KSA's Workload-Identity reference to a GCP SA resolves. A module is imported only when a config has
+# a target of its kind: a fault in one provider cannot stop a run that does not use it.
+PROVIDERS = {"gcp": "providers.gcp", "kubernetes": "providers.kubernetes"}
 
-# Union of subsystem names across providers — for --only validation + help text.
-ALL_HANDLERS = [n for p in PROVIDERS.values() for n in p.HANDLERS]
-ALL_PRUNERS = [n for p in PROVIDERS.values() for n in p.PRUNERS]
-# Subsystems that run ONLY when --only names them, in either mode (never part of a run of everything).
-ALL_NAMED_ONLY = [n for p in PROVIDERS.values() for n in getattr(p, "NAMED_ONLY", {})]
+
+def load_providers(targets):
+    """{kind: module} for the kinds these targets use. All of them are resolved before any target runs.
+    An entry of PROVIDERS that is not a name is used as it is (the tests put stubs there)."""
+    loaded = {}
+    for target in targets:
+        kind = target["kind"]
+        if kind not in PROVIDERS:
+            sys.exit(f"unknown target kind {kind!r}; known kinds: {', '.join(PROVIDERS)}")
+        entry = PROVIDERS[kind]
+        loaded[kind] = importlib.import_module(entry) if isinstance(entry, str) else entry
+    return loaded
+
+
+def check_only(only, prune, providers):
+    """--only must name a subsystem of a provider this config uses: add or prune by mode, or one that
+    runs only when named."""
+    valid = set()
+    for p in providers.values():
+        valid |= set(p.PRUNERS if prune else p.HANDLERS) | set(getattr(p, "NAMED_ONLY", {}))
+    if only not in valid:
+        sys.exit(f"--only {only!r} invalid for {'prune' if prune else 'add'} mode of this config "
+                 f"(target kinds: {', '.join(providers)}); choose from {sorted(valid)}")
 
 
 def targets_of(cfg):
@@ -73,13 +91,13 @@ def config_root():
     return core.config_root()
 
 
-def _retire_all(project_key, targets, mode):
+def _retire_all(project_key, targets, providers, mode):
     """Retire mode, ALL-OR-NOTHING ACROSS TARGETS: validate and check every target's retire set
     first (reads only), and delete only if no target is blocked. A provider without RETIRERS is
     skipped before preflight, so no add handler or pruner can run under --retire."""
     checked, blocked = [], []
     for target in targets:
-        provider = PROVIDERS[target["kind"]]
+        provider = providers[target["kind"]]
         if not getattr(provider, "RETIRERS", None):
             continue
         validate = getattr(provider, "validate", None)
@@ -121,10 +139,14 @@ def run(project_key, apply=False, only=None, prune=False, retire=False):
                  "read. Set it under project: of each target.")
 
     mode = ("PRUNE " if prune else "RETIRE " if retire else "") + ("APPLY" if apply else "DRY-RUN")
+    targets = targets_of(cfg)
+    providers = load_providers(targets)
+    if only and not retire:
+        check_only(only, prune, providers)
     if retire:
-        _retire_all(project_key, targets_of(cfg), mode)
-    for target in ([] if retire else targets_of(cfg)):
-        provider = PROVIDERS[target["kind"]]
+        _retire_all(project_key, targets, providers, mode)
+    for target in ([] if retire else targets):
+        provider = providers[target["kind"]]
         validate = getattr(provider, "validate", None)
         if validate:
             validate(target)
@@ -173,8 +195,8 @@ def main():
     mode.add_argument("--prune", action="store_true",
                     help="subtractive: REMOVE bindings/objects config no longer declares "
                          "(gcp: role bindings; kubernetes: managed netpol/rbac/ksa — never a namespace)")
-    ap.add_argument("--only", help="single subsystem/pruner (add: %s; prune: %s; named only: %s)"
-                    % (", ".join(ALL_HANDLERS), ", ".join(ALL_PRUNERS), ", ".join(ALL_NAMED_ONLY)))
+    ap.add_argument("--only", help="single subsystem/pruner of a provider this config uses "
+                    "(a name it does not have is refused with the list of valid ones)")
     ap.add_argument("--config-root", help="root holding projects/<key>/config.yaml "
                     "(default: $PROVISION_CONFIG_ROOT or cwd)")
     args = ap.parse_args()
@@ -182,10 +204,6 @@ def main():
         os.environ["PROVISION_CONFIG_ROOT"] = args.config_root
     if args.retire and args.only:
         ap.error("--only is invalid in retire mode (it runs exactly the retire pass)")
-    valid = set(ALL_PRUNERS if args.prune else ALL_HANDLERS) | set(ALL_NAMED_ONLY)
-    if args.only and args.only not in valid:
-        ap.error(f"--only {args.only!r} invalid for {'prune' if args.prune else 'add'} mode; "
-                 f"choose from {sorted(valid)}")
     run(args.project, apply=args.apply, only=args.only, prune=args.prune, retire=args.retire)
 
 
