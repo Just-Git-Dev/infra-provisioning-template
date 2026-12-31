@@ -73,6 +73,7 @@ lock:
 tests: venv
 	$(PY) tests/test_engine.py
 	$(PY) tests/test_kubernetes.py
+	$(PY) tests/test_provider_isolation.py
 	$(PY) tests/test_repo_links.py
 	$(PY) tests/test_service_agents.py
 	$(PY) tests/test_baseline.py

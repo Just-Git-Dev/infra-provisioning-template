@@ -5,8 +5,9 @@ the alternatives were. Newest first.
 
 ## Index
 
-52 entries. Newest first.
+53 entries. Newest first.
 
+- [2026-12-31 — A provider is loaded only when a config uses it](#2026-12-31--a-provider-is-loaded-only-when-a-config-uses-it)
 - `2026-12-31` — [zizmor replaces our own action-pin check](#2026-12-31--zizmor-replaces-our-own-action-pin-check)
 - [2026-12-29 — Review fixes: check names before the first write, and check the derived deployer before a hand-over](#2026-12-29--review-fixes-check-names-before-the-first-write-and-check-the-derived-deployer-before-a-hand-over)
 - [2026-12-29 — A baseline KMS key names the accounts that use it (used_by)](#2026-12-29--a-baseline-kms-key-names-the-accounts-that-use-it-used_by)
@@ -59,6 +60,16 @@ the alternatives were. Newest first.
 - [2026-08-21 — caller inputs move to `env:`; CI grows actionlint and lints `action.yml` itself](#2026-08-21--caller-inputs-move-to-env-ci-grows-actionlint-and-lints-actionyml-itself)
 - [2026-08-20 — SHA-pin this repo's own actions and enforce it in CI](#2026-08-20--sha-pin-this-repos-own-actions-and-enforce-it-in-ci)
 - [2026-08-20 — port the two mutation-path engine fixes from the consumer; release v1.0.1](#2026-08-20--port-the-two-mutation-path-engine-fixes-from-the-consumer-release-v101)
+
+## 2026-12-31 — A provider is loaded only when a config uses it
+
+What: `provision.py` maps a target `kind` to a module name and imports it only when the config has a target of that kind. `--only` is checked after the config is read, against the providers that config loaded. All target kinds are resolved before any target runs.
+
+Why: both providers were imported on every run, so a fault in one stopped every run of every config, also configs that never use it.
+
+Visible changes: `--only ksa` on a config with no Kubernetes target is refused instead of doing nothing (the same holds for any name the loaded providers do not have). A refused `--only` now exits 1, not 2, and `--help` no longer lists the names; the refusal does. An unknown `kind` gives a message instead of a `KeyError`, and no earlier target has run by then.
+
+Rejected: keeping a second, hand-written list of the names in `provision.py` for the early check and the help text; it would drift from the providers.
 
 ## 2026-12-31 — zizmor replaces our own action-pin check
 
