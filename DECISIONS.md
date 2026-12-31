@@ -69,6 +69,8 @@ Why: both providers were imported on every run, so a fault in one stopped every 
 
 Visible changes: `--only ksa` on a config with no Kubernetes target is refused instead of doing nothing (the same holds for any name the loaded providers do not have). A refused `--only` now exits 1, not 2, and `--help` no longer lists the names; the refusal does. An unknown `kind` gives a message instead of a `KeyError`, and no earlier target has run by then.
 
+For a repo whose tests import `provision`: `ALL_HANDLERS`, `ALL_PRUNERS` and `ALL_NAMED_ONLY` are gone and `PROVIDERS` holds module names; use `load_providers([{"kind": "gcp"}])["gcp"]`. The action's inputs did not change.
+
 Rejected: keeping a second, hand-written list of the names in `provision.py` for the early check and the help text; it would drift from the providers.
 
 ## 2026-12-31 — zizmor replaces our own action-pin check
